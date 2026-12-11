@@ -49,6 +49,7 @@ openboard restore WEB-12                            bring an archived item back 
 openboard link WEB-12 blocks WEB-15                 link items (`blocks`, `relates`) or add `evidence` (<url-or-path>)
 openboard unlink WEB-12 <link-id>                   remove a link by its id from `show`
 openboard delete WEB-12 --yes                       delete for good (no undo); prefer archive
+openboard import-file WEB export.csv                import Jira CSV, Linear CSV, or GitHub gh JSON offline
 openboard mcp                                       run as an MCP server on stdin and stdout
 ```
 

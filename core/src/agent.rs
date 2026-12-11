@@ -297,6 +297,7 @@ pub fn call(store: &Arc<ProjectStore>, tool: &str, args: &Value) -> Result<Value
         "restore_task" => restore_task(store, &args),
         "link_task" => link_task(store, &args),
         "unlink_task" => unlink_task(store, &args),
+        "import_file" => import_file(store, &args),
         "delete_task" => delete_task(store, &args),
         other => Err(CoreError::invalid(format!("Unknown tool '{other}'."))),
     }
@@ -938,6 +939,15 @@ fn unlink_task(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
     Ok(json!({ "unlinked": link_id }))
 }
 
+fn import_file(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
+    let project = project_by_key(store, &args.required("project")?)?;
+    let path = args.required("path")?;
+    let content =
+        std::fs::read_to_string(&path).map_err(|err| CoreError::invalid(format!("Could not read '{path}': {err}")))?;
+    let imported = store.import_external(project.id, content)?;
+    Ok(json!({ "project": project.key, "imported": imported }))
+}
+
 fn delete_task(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
     let (context, task) = find_task(store, &args.required("id")?)?;
     let id = format!("{}-{}", context.project.key, task.number);
@@ -1108,6 +1118,12 @@ pub fn parse_command(args: &[String]) -> Result<Command, CoreError> {
             options.insert("project".into(), json!(positional[0]));
             options.insert("path".into(), json!(positional[1]));
             "set_project_repository"
+        }
+        "import-file" => {
+            need(2, "import-file <PROJECT> <PATH>")?;
+            options.insert("project".into(), json!(positional[0]));
+            options.insert("path".into(), json!(positional[1..].join(" ")));
+            "import_file"
         }
         "tasks" => {
             need(1, "tasks <PROJECT> [--status S] [--label L] [--module M] [--agent A] [--session S] [--all]")?;
