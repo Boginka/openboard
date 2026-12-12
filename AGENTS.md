@@ -49,6 +49,10 @@ openboard restore WEB-12                            bring an archived item back 
 openboard link WEB-12 blocks WEB-15                 link items (`blocks`, `relates`) or add `evidence` (<url-or-path>)
 openboard unlink WEB-12 <link-id>                   remove a link by its id from `show`
 openboard delete WEB-12 --yes                       delete for good (no undo); prefer archive
+openboard export [FILE] [--project WEB]             all data, or one project, as an export file
+                                                    (printed when there is no FILE)
+openboard import FILE [--replace --yes]             add an export file's items (same ids are
+                                                    overwritten); --replace deletes everything first
 openboard mcp                                       run as an MCP server on stdin and stdout
 ```
 
@@ -67,7 +71,7 @@ Add it to Claude Code with `claude mcp add openboard -- openboard mcp`. Tools: `
 `list_tasks`, `get_task`, `search_tasks`, `create_task`, `create_tasks`, `create_label`, `create_module`,
 `update_task`, `claim_task`, `release_task`, `archive_task`, `restore_task`, `link_task`, `unlink_task`. They take the same fields as the command, in
 snake_case (`append_notes`, `add_labels`, `include_done`, `archived`, `agent_session`, `blocked`). There is no delete tool: archive instead, which the user
-can undo in the app.
+can undo in the app. Export and import are on the command only.
 
 ## Claiming work
 

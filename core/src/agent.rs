@@ -16,6 +16,7 @@ use crate::model::{
     normalize_agent,
 };
 use crate::store::ProjectStore;
+use crate::transfer::ImportMode;
 
 const AGENTS_MD: &str = include_str!("../../AGENTS.md");
 /// Where the guide ends in `AGENTS.md`; what follows is for people and agents changing OpenBoard's code.
@@ -298,6 +299,8 @@ pub fn call(store: &Arc<ProjectStore>, tool: &str, args: &Value) -> Result<Value
         "link_task" => link_task(store, &args),
         "unlink_task" => unlink_task(store, &args),
         "delete_task" => delete_task(store, &args),
+        "export_data" => export_data(store, &args),
+        "import_data" => import_data(store, &args),
         other => Err(CoreError::invalid(format!("Unknown tool '{other}'."))),
     }
 }
@@ -945,6 +948,36 @@ fn delete_task(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
     Ok(json!({ "deleted": id }))
 }
 
+/// The command's `export`: the whole store, or one project, in the export file format. Written to
+/// `file` when given, otherwise returned as the answer.
+fn export_data(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
+    let json = match args.text("project").filter(|key| !key.is_empty()) {
+        Some(key) => store.export_project_json(project_by_key(store, &key)?.id)?,
+        None => store.export_json()?,
+    };
+    let exported: Value = serde_json::from_str(&json).map_err(|error| CoreError::invalid(error.to_string()))?;
+    let Some(file) = args.text("file").filter(|file| !file.is_empty()) else { return Ok(exported) };
+    std::fs::write(&file, json)?;
+    let count = |key: &str| exported[key].as_array().map_or(0, Vec::len);
+    Ok(json!({ "exported": file, "projects": count("projects"), "tasks": count("tasks") }))
+}
+
+/// The command's `import`: adds an export file's items, overwriting those with the same id, or with
+/// `replace` deletes everything first.
+fn import_data(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
+    let file = args.required("file")?;
+    let json = std::fs::read_to_string(&file)?;
+    let replace = args.0.get("replace").and_then(Value::as_bool).unwrap_or(false);
+    let mode = if replace { ImportMode::Replace } else { ImportMode::Merge };
+    let summary = store.import_json(json, mode)?;
+    Ok(json!({
+        "imported": file,
+        "mode": if replace { "replace" } else { "merge" },
+        "projects": summary.projects,
+        "tasks": summary.tasks,
+    }))
+}
+
 // MARK: MCP
 
 /// Answers one MCP (JSON-RPC 2.0) message. Notifications get no answer.
@@ -1043,7 +1076,7 @@ pub fn parse_command(args: &[String]) -> Result<Command, CoreError> {
         if let Some(name) = arg.strip_prefix("--") {
             let key = name.replace('-', "_");
             match key.as_str() {
-                "all" | "top" | "yes" | "archived" | "force" | "blocked" => {
+                "all" | "top" | "yes" | "archived" | "force" | "blocked" | "replace" => {
                     options.insert(key, json!(true));
                 }
                 "no_due" => {
@@ -1204,6 +1237,29 @@ pub fn parse_command(args: &[String]) -> Result<Command, CoreError> {
             options.insert("id".into(), json!(positional[0]));
             "delete_task"
         }
+        "export" => {
+            if let Some(extra) = positional.get(1) {
+                return Err(CoreError::invalid(format!(
+                    "Unexpected '{extra}'. Usage: openboard export [FILE] [--project PROJECT]"
+                )));
+            }
+            if let Some(file) = positional.first() {
+                options.insert("file".into(), json!(file));
+            }
+            "export_data"
+        }
+        "import" => {
+            exactly(1, "import <FILE> [--replace --yes]")?;
+            if options.get("replace").is_some() && options.remove("yes").is_none() {
+                return Ok(Command::Refused(format!(
+                    "--replace deletes everything in the store before loading {}, and can't be undone. \
+                     Run `openboard import {} --replace --yes` to confirm, or leave out --replace to add to it.",
+                    positional[0], positional[0]
+                )));
+            }
+            options.insert("file".into(), json!(positional[0]));
+            "import_data"
+        }
         other => return Err(CoreError::invalid(format!("Unknown command '{other}'. Run `openboard help`."))),
     };
     Ok(Command::Tool(tool, Value::Object(options)))
@@ -1235,6 +1291,37 @@ mod tests {
 
     fn run(store: &Arc<ProjectStore>, tool: &str, args: Value) -> Result<Value, CoreError> {
         call(store, tool, &args)
+    }
+
+    #[test]
+    fn export_and_import_go_through_a_file() {
+        let store = store();
+        run(&store, "create_task", json!({ "project": "WEB", "title": "Ship it", "labels": ["Bug"] })).unwrap();
+        let dir = std::env::temp_dir().join(format!("openboard-export-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("backup.json").to_string_lossy().into_owned();
+
+        // Without a file the export is the answer itself; with one it's written and summed up.
+        let answer = run(&store, "export_data", json!({})).unwrap();
+        assert_eq!(answer["format"], "openboard");
+        let written = run(&store, "export_data", json!({ "file": file, "project": "WEB" })).unwrap();
+        assert_eq!((written["projects"].as_u64(), written["tasks"].as_u64()), (Some(1), Some(1)));
+        assert!(run(&store, "export_data", json!({ "project": "NOPE" })).is_err());
+
+        let empty = ProjectStore::open(IN_MEMORY.into()).unwrap();
+        let imported = run(&empty, "import_data", json!({ "file": file })).unwrap();
+        assert_eq!((imported["mode"].as_str(), imported["tasks"].as_u64()), (Some("merge"), Some(1)));
+        let task = run(&empty, "get_task", json!({ "id": "WEB-1" })).unwrap();
+        assert_eq!((task["title"].as_str(), task["labels"][0].as_str()), (Some("Ship it"), Some("Bug")));
+
+        // Replace drops what the file doesn't have.
+        run(&empty, "create_task", json!({ "project": "WEB", "title": "Only here" })).unwrap();
+        run(&empty, "import_data", json!({ "file": file, "replace": true })).unwrap();
+        assert!(run(&empty, "get_task", json!({ "id": "WEB-2" })).is_err());
+
+        assert!(run(&empty, "import_data", json!({ "file": dir.join("missing.json") })).is_err());
+        assert!(!TOOLS.iter().any(|tool| tool.name == "export_data" || tool.name == "import_data"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1563,6 +1650,22 @@ mod tests {
             parse_command(&argv("delete|WEB-1|--yes")).unwrap(),
             Command::Tool("delete_task", json!({ "id": "WEB-1" }))
         );
+        assert_eq!(parse_command(&argv("export")).unwrap(), Command::Tool("export_data", json!({})));
+        assert_eq!(
+            parse_command(&argv("export|backup.json|--project|WEB")).unwrap(),
+            Command::Tool("export_data", json!({ "file": "backup.json", "project": "WEB" }))
+        );
+        assert!(parse_command(&argv("export|a.json|b.json")).is_err());
+        assert_eq!(
+            parse_command(&argv("import|backup.json")).unwrap(),
+            Command::Tool("import_data", json!({ "file": "backup.json" }))
+        );
+        assert!(matches!(parse_command(&argv("import|backup.json|--replace")).unwrap(), Command::Refused(_)));
+        assert_eq!(
+            parse_command(&argv("import|backup.json|--replace|--yes")).unwrap(),
+            Command::Tool("import_data", json!({ "file": "backup.json", "replace": true }))
+        );
+        assert!(parse_command(&argv("import")).is_err());
         assert!(parse_command(&argv("add|WEB")).is_err());
         assert!(parse_command(&argv("edit|WEB-1|--title")).is_err());
         assert!(parse_command(&argv("frobnicate")).is_err());
