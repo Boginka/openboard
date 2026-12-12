@@ -30,6 +30,7 @@ const MIGRATIONS: &[Migration] = &[
     add_device_and_clock,
     feed::create_table,
     add_sync_history,
+    ensure_item_links,
 ];
 
 pub(crate) const DEFAULT_LANES: [(&str, TaskStatus); 4] = [
@@ -309,7 +310,7 @@ fn add_task_agent_claim(conn: &Connection) -> Result<(), CoreError> {
 fn add_item_links(conn: &Connection) -> Result<(), CoreError> {
     conn.execute_batch(
         r"
-        CREATE TABLE item_link (
+        CREATE TABLE IF NOT EXISTS item_link (
             id          TEXT PRIMARY KEY,
             source_item TEXT NOT NULL REFERENCES task(id) ON DELETE CASCADE,
             kind        TEXT NOT NULL CHECK (kind IN ('blocks', 'relates', 'evidence')),
@@ -321,8 +322,8 @@ fn add_item_links(conn: &Connection) -> Result<(), CoreError> {
                 (kind = 'evidence' AND target_item IS NULL AND target_ref IS NOT NULL)
             )
         );
-        CREATE INDEX item_link_by_source ON item_link (source_item);
-        CREATE INDEX item_link_by_target ON item_link (target_item);
+        CREATE INDEX IF NOT EXISTS item_link_by_source ON item_link (source_item);
+        CREATE INDEX IF NOT EXISTS item_link_by_target ON item_link (target_item);
         ",
     )?;
     Ok(())
@@ -461,16 +462,34 @@ fn add_history_actor(conn: &Connection) -> Result<(), CoreError> {
 fn add_device_and_clock(conn: &Connection) -> Result<(), CoreError> {
     conn.execute_batch(
         r"
-        CREATE TABLE device (
+        CREATE TABLE IF NOT EXISTS device (
             id     TEXT NOT NULL,
             clock  TEXT NOT NULL DEFAULT ''
         );
-        INSERT INTO device (id) VALUES (lower(hex(randomblob(8))));
-        ALTER TABLE task_change ADD COLUMN device TEXT NOT NULL DEFAULT '';
-        ALTER TABLE task_change ADD COLUMN clock TEXT NOT NULL DEFAULT '';
+        INSERT INTO device (id) SELECT lower(hex(randomblob(8))) WHERE NOT EXISTS (SELECT 1 FROM device);
         ",
     )?;
+    add_column(conn, "task_change", "device", "TEXT NOT NULL DEFAULT ''")?;
+    add_column(conn, "task_change", "clock", "TEXT NOT NULL DEFAULT ''")
+}
+
+/// Adds a column unless the table has it. The sync migrations run again on stores that builds of
+/// the sync work, made before `add_item_links` took its place, already moved to a later schema.
+fn add_column(conn: &Connection, table: &str, column: &str, declaration: &str) -> Result<(), CoreError> {
+    let exists: bool = conn.query_row(
+        &format!("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = ?1"),
+        [column],
+        |row| row.get::<_, i64>(0).map(|count| count > 0),
+    )?;
+    if !exists {
+        conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {declaration}"))?;
+    }
     Ok(())
+}
+
+/// `add_item_links` once more, for stores that builds of the sync work moved past its place.
+fn ensure_item_links(conn: &Connection) -> Result<(), CoreError> {
+    add_item_links(conn)
 }
 
 /// What device sync and connectors need to keep every incoming change: the newest clock of each
@@ -478,20 +497,15 @@ fn add_device_and_clock(conn: &Connection) -> Result<(), CoreError> {
 fn add_sync_history(conn: &Connection) -> Result<(), CoreError> {
     conn.execute_batch(
         r"
-        CREATE TABLE field_clock (
+        CREATE TABLE IF NOT EXISTS field_clock (
             entity     TEXT NOT NULL,
             entity_id  TEXT NOT NULL,
             field      TEXT NOT NULL,
             clock      TEXT NOT NULL,
             PRIMARY KEY (entity, entity_id, field)
         ) WITHOUT ROWID;
-        CREATE INDEX change_feed_by_origin ON change_feed (origin) WHERE origin != '';
-        ALTER TABLE task_change ADD COLUMN origin TEXT NOT NULL DEFAULT '';
-        ALTER TABLE task_change ADD COLUMN outcome TEXT NOT NULL DEFAULT '';
-        ALTER TABLE task_change ADD COLUMN old_raw TEXT NOT NULL DEFAULT '';
-        ALTER TABLE task_change ADD COLUMN new_raw TEXT NOT NULL DEFAULT '';
-        ALTER TABLE task_change ADD COLUMN reason TEXT NOT NULL DEFAULT '';
-        CREATE TABLE entity_change (
+        CREATE INDEX IF NOT EXISTS change_feed_by_origin ON change_feed (origin) WHERE origin != '';
+        CREATE TABLE IF NOT EXISTS entity_change (
             seq         INTEGER PRIMARY KEY AUTOINCREMENT,
             entity      TEXT NOT NULL,
             entity_id   TEXT NOT NULL,
@@ -509,9 +523,12 @@ fn add_sync_history(conn: &Connection) -> Result<(), CoreError> {
             new_raw     TEXT NOT NULL DEFAULT '',
             reason      TEXT NOT NULL DEFAULT ''
         );
-        CREATE INDEX entity_change_by_entity ON entity_change (entity, entity_id, at);
+        CREATE INDEX IF NOT EXISTS entity_change_by_entity ON entity_change (entity, entity_id, at);
         ",
     )?;
+    for column in ["origin", "outcome", "old_raw", "new_raw", "reason"] {
+        add_column(conn, "task_change", column, "TEXT NOT NULL DEFAULT ''")?;
+    }
     Ok(())
 }
 
@@ -592,6 +609,49 @@ pub(crate) fn latest_change(conn: &Connection, task_id: &str) -> Result<Option<L
     })
 }
 
+/// Saves a local history entry with the raw values (ids, as JSON) beside what it shows, so restoring
+/// it still works after a lane, label, module, or cycle is renamed.
+pub(crate) fn record_change_raw(
+    conn: &Connection,
+    change: &TaskChange,
+    old_raw: &serde_json::Value,
+    new_raw: &serde_json::Value,
+) -> Result<(), CoreError> {
+    record_change(conn, change, true)?;
+    conn.prepare_cached("UPDATE task_change SET old_raw = ?1, new_raw = ?2 WHERE seq = last_insert_rowid()")?
+        .execute(params![old_raw.to_string(), new_raw.to_string()])?;
+    Ok(())
+}
+
+/// History of a project and its lanes, labels, cycles, modules, and pins, newest first, as agents
+/// see it (`change` is the id `restore_change` takes).
+pub(crate) fn item_changes(conn: &Connection, project_id: &str) -> Result<Vec<serde_json::Value>, CoreError> {
+    let mut statement = conn.prepare(
+        "SELECT seq, entity, entity_id, at, field, old_value, new_value, actor, outcome, reason FROM entity_change
+         WHERE project_id = ?1 ORDER BY seq DESC",
+    )?;
+    let rows = statement.query_map([project_id], |row| {
+        let mut entry = serde_json::json!({
+            "change": format!("e{}", row.get::<_, i64>(0)?),
+            "item": row.get::<_, String>(1)?,
+            "item_id": row.get::<_, String>(2)?,
+            "at": row.get::<_, i64>(3)?,
+            "field": row.get::<_, String>(4)?,
+            "from": row.get::<_, String>(5)?,
+            "to": row.get::<_, String>(6)?,
+            "actor": row.get::<_, String>(7)?,
+        });
+        for (key, index) in [("outcome", 8), ("reason", 9)] {
+            let value: String = row.get(index)?;
+            if !value.is_empty() {
+                entry[key] = serde_json::json!(value);
+            }
+        }
+        Ok(entry)
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
 /// Gives an existing change a new value and time, and a new clock: it's a new edit to the field.
 pub(crate) fn extend_change(conn: &Connection, seq: i64, new_value: &str, at: i64) -> Result<(), CoreError> {
     let clock = next_clock(conn)?;
@@ -609,7 +669,7 @@ pub(crate) fn delete_change(conn: &Connection, seq: i64) -> Result<(), CoreError
 pub(crate) fn task_changes(conn: &Connection, task_id: Option<&str>) -> Result<Vec<TaskChange>, CoreError> {
     let order = if task_id.is_some() { "DESC" } else { "ASC" };
     let sql = format!(
-        "SELECT task_id, at, field, old_value, new_value, actor, outcome FROM task_change
+        "SELECT task_id, at, field, old_value, new_value, actor, outcome, seq FROM task_change
          WHERE ?1 IS NULL OR task_id = ?1 ORDER BY at {order}, seq {order}"
     );
     let changes = conn
@@ -623,6 +683,7 @@ pub(crate) fn task_changes(conn: &Connection, task_id: Option<&str>) -> Result<V
                 new_value: row.get(4)?,
                 actor: row.get(5)?,
                 outcome: row.get(6)?,
+                seq: row.get(7)?,
             })
         })?
         .collect::<Result<_, _>>()?;

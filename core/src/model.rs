@@ -333,6 +333,9 @@ pub struct TaskChange {
     /// `renumbered`.
     #[serde(default)]
     pub outcome: String,
+    /// This entry's number in this store, for restoring it (`t<seq>`). Export files leave it out.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub seq: i64,
 }
 
 /// Everything a project starts with, from the New Project form in the sidebar.
@@ -660,6 +663,10 @@ pub(crate) fn validate_commit_metadata(id: Option<&str>, date: Option<&str>) -> 
         }
         _ => Err(CoreError::invalid("A commit hash and its Git timestamp must be stored together.")),
     }
+}
+
+fn is_zero(value: &i64) -> bool {
+    *value == 0
 }
 
 pub(crate) fn validate_date(value: &str) -> Result<(), CoreError> {

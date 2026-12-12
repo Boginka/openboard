@@ -14,11 +14,12 @@ use crate::model::{
 const FORMAT: &str = "openboard";
 /// Version 2 added lanes, version 3 project keys, task numbers, labels, and five priorities,
 /// version 4 task types, cycles, and modules, version 5 project themes, version 6 sidebar pins, version 7 task history, version 8 archived tasks,
-/// version 9 the agent that holds a task, version 10 commit metadata, version 11 history actor, version 12 work item links.
+/// version 9 the agent that holds a task, version 10 commit metadata, version 11 history actor, version 12 work item links,
+/// version 13 History outcomes.
 /// Older files still import:
 /// tasks land in lanes by status and get keys and numbers on the way in, and projects get the
 /// default theme.
-const VERSION: u32 = 12;
+const VERSION: u32 = 13;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
 #[serde(rename_all = "lowercase")]
@@ -76,6 +77,8 @@ fn export_projects(connection: &Connection, only: Option<&str>) -> Result<String
     let history = db::task_changes(connection, None)?
         .into_iter()
         .filter(|c| exported_task_ids.contains(c.task_id.as_str()))
+        // Entry numbers belong to this store; the file leaves them out.
+        .map(|c| TaskChange { seq: 0, ..c })
         .collect();
     let links = db::item_links(connection, None)?
         .into_iter()

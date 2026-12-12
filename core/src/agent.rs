@@ -271,6 +271,16 @@ pub const TOOLS: &[Tool] = &[
             })
         },
     },
+    Tool {
+        name: "get_history",
+        description: "History of a work item (WEB-12) or of a project's lanes, labels, modules, and pins (WEB), newest first. Each entry has a `change` id for restore_change. `actor` keeps one actor's entries.",
+        schema: || json!({"type":"object", "properties":{"id":{"type":"string"}, "actor":{"type":"string"}}, "required":["id"]}),
+    },
+    Tool {
+        name: "restore_change",
+        description: "Set back the value a History entry set (its `change` id, t12 or e12), as a new edit that every device takes. Brings back an item deleted on another device too.",
+        schema: || json!({"type":"object", "properties":{"change":{"type":"string"}}, "required":["change"]}),
+    },
 ];
 
 /// Runs one tool. `delete_task` is here too, for the command; MCP clients don't see it.
@@ -298,6 +308,12 @@ pub fn call(store: &Arc<ProjectStore>, tool: &str, args: &Value) -> Result<Value
         "restore_task" => restore_task(store, &args),
         "link_task" => link_task(store, &args),
         "unlink_task" => unlink_task(store, &args),
+        "get_history" => get_history(store, &args),
+        "restore_change" => {
+            let change = args.required("change")?;
+            store.restore_change(change.clone())?;
+            Ok(json!({ "restored": change }))
+        }
         "delete_task" => delete_task(store, &args),
         "export_data" => export_data(store, &args),
         "import_data" => import_data(store, &args),
@@ -598,27 +614,50 @@ fn get_task(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
     let links = store.item_links(Some(task.id.clone()))?;
     value["links"] =
         json!(links.iter().map(|link| format_link_json(store, &task.id, link)).collect::<Result<Vec<_>, _>>()?);
-    value["history"] = json!(
-        store
-            .task_history(task.id.clone())?
-            .into_iter()
-            .map(|change| {
-                let mut entry = json!({
-                    "at": change.at,
-                    "field": change.field,
-                    "from": change.old_value,
-                    "to": change.new_value,
-                    "actor": change.actor,
-                });
-                // Only changes from another device have one: `older` ones weren't applied.
-                if !change.outcome.is_empty() {
-                    entry["outcome"] = json!(change.outcome);
-                }
-                entry
-            })
-            .collect::<Vec<_>>()
-    );
+    value["history"] = json!(task_history(store, &task, None)?);
     Ok(value)
+}
+
+/// A task's History as agents see it. `change` (`t12`) is what `restore_change` takes.
+fn task_history(store: &ProjectStore, task: &TaskItem, actor: Option<&str>) -> Result<Vec<Value>, CoreError> {
+    Ok(store
+        .task_history(task.id.clone())?
+        .into_iter()
+        .filter(|change| actor.is_none_or(|actor| change.actor == actor))
+        .map(|change| {
+            let mut entry = json!({
+                "change": format!("t{}", change.seq),
+                "at": change.at,
+                "field": change.field,
+                "from": change.old_value,
+                "to": change.new_value,
+                "actor": change.actor,
+            });
+            // Only changes from another device have one: `older` ones weren't applied.
+            if !change.outcome.is_empty() {
+                entry["outcome"] = json!(change.outcome);
+            }
+            entry
+        })
+        .collect())
+}
+
+/// `WEB-12`: the task's History. `WEB`: the History of the project itself and its lanes, labels,
+/// cycles, modules, and pins, deletes included (`e12` ids).
+fn get_history(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
+    let id = args.required("id")?;
+    let actor = args.text("actor").filter(|actor| !actor.is_empty());
+    if id.contains('-') {
+        let (context, task) = find_task(store, &id)?;
+        let name = format!("{}-{}", context.project.key, task.number);
+        return Ok(json!({ "id": name, "history": task_history(store, &task, actor.as_deref())? }));
+    }
+    let project = project_by_key(store, &id)?;
+    let entries = crate::db::item_changes(&store.connection(), &project.id)?
+        .into_iter()
+        .filter(|entry| actor.as_deref().is_none_or(|actor| entry["actor"] == actor))
+        .collect::<Vec<_>>();
+    Ok(json!({ "project": project.key, "history": entries }))
 }
 
 fn search_tasks(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
@@ -1092,7 +1131,7 @@ pub fn parse_command(args: &[String]) -> Result<Command, CoreError> {
         if let Some(name) = arg.strip_prefix("--") {
             let key = name.replace('-', "_");
             match key.as_str() {
-                "all" | "top" | "yes" | "archived" | "force" | "blocked" | "replace" | "follow" => {
+                "all" | "top" | "yes" | "archived" | "force" | "replace" | "follow" | "blocked" => {
                     options.insert(key, json!(true));
                 }
                 "no_due" => {
@@ -1166,10 +1205,20 @@ pub fn parse_command(args: &[String]) -> Result<Command, CoreError> {
             }
             "list_tasks"
         }
-        "show" | "history" => {
+        "show" => {
             exactly(1, "show <ID>")?;
             options.insert("id".into(), json!(positional[0]));
             "get_task"
+        }
+        "history" => {
+            exactly(1, "history <ID OR PROJECT> [--actor NAME]")?;
+            options.insert("id".into(), json!(positional[0]));
+            "get_history"
+        }
+        "restore-change" => {
+            exactly(1, "restore-change <CHANGE>")?;
+            options.insert("change".into(), json!(positional[0]));
+            "restore_change"
         }
         "search" => {
             need(1, "search <WORDS> [--limit N]")?;
@@ -1739,6 +1788,11 @@ mod tests {
         assert!(parse_command(&argv("add|WEB")).is_err());
         assert!(parse_command(&argv("edit|WEB-1|--title")).is_err());
         assert!(parse_command(&argv("frobnicate")).is_err());
+        let Command::Tool(tool, args) = parse_command(&argv("history|WEB-3|--actor|codex")).unwrap() else { panic!() };
+        assert_eq!((tool, &args), ("get_history", &json!({ "id": "WEB-3", "actor": "codex" })));
+        let Command::Tool(tool, args) = parse_command(&argv("restore-change|t12")).unwrap() else { panic!() };
+        assert_eq!((tool, &args), ("restore_change", &json!({ "change": "t12" })));
+        assert!(parse_command(&argv("restore-change")).is_err());
     }
 
     #[test]
@@ -1770,7 +1824,9 @@ mod tests {
                 "archive_task",
                 "restore_task",
                 "link_task",
-                "unlink_task"
+                "unlink_task",
+                "get_history",
+                "restore_change"
             ]
         );
 

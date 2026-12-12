@@ -18,7 +18,7 @@ const LOCAL_FIELDS: [&str; 3] = ["agent", "agent_session", "agent_claim"];
 pub(crate) fn create_table(conn: &Connection) -> Result<(), CoreError> {
     conn.execute_batch(
         r"
-        CREATE TABLE change_feed (
+        CREATE TABLE IF NOT EXISTS change_feed (
             seq        INTEGER PRIMARY KEY AUTOINCREMENT,
             origin     TEXT NOT NULL DEFAULT '',
             clock      TEXT NOT NULL,

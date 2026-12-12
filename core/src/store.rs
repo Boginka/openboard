@@ -3,6 +3,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use rusqlite::{Connection, TransactionBehavior};
+use serde_json::json;
 
 use crate::db;
 use crate::error::CoreError;
@@ -209,7 +210,19 @@ impl ProjectStore {
         };
         let (before, after) = (names(&task.label_ids)?, names(&updated.label_ids)?);
         if before != after {
-            record(&transaction, &task_id, "labels", &before, &after, &self.current_actor())?;
+            let ids = |ids: &[String]| {
+                let mut ids = ids.to_vec();
+                ids.sort();
+                serde_json::json!(ids)
+            };
+            record_raw(
+                &transaction,
+                &task_id,
+                "labels",
+                (&before, ids(&task.label_ids)),
+                (&after, ids(&updated.label_ids)),
+                &self.current_actor(),
+            )?;
         }
         transaction.commit()?;
         Ok(updated)
@@ -334,7 +347,8 @@ impl ProjectStore {
             let moved = TaskItem { lane_id: target.id.clone(), ..task }.with_status(target.status);
             db::upsert_task(&transaction, &moved)?;
             let actor = self.current_actor();
-            record(&transaction, task_id, "status", &lane.name, &target.name, &actor)?;
+            let (from, to) = ((lane.name.as_str(), json!(lane.id)), (target.name.as_str(), json!(target.id)));
+            record_raw(&transaction, task_id, "status", from, to, &actor)?;
             end_claim_if_finished(&transaction, &moved, &actor)?;
         }
         db::set_task_order(&transaction, &order)?;
@@ -810,6 +824,13 @@ impl ProjectStore {
         db::task_changes(&self.connection(), Some(&task_id))
     }
 
+    /// Brings back the value a History entry set, as a new edit here: `t<seq>` for a task's entry
+    /// (`TaskChange::seq`), `e<seq>` for one of a project, lane, label, cycle, module, or pin. It gets
+    /// a new clock, so it wins over what other devices have and syncs out like any edit.
+    pub fn restore_change(&self, change: String) -> Result<(), CoreError> {
+        crate::restore::restore(self, &change)
+    }
+
     /// Links involving `task_id` (as source or target), or every link in the store when `None`.
     pub fn item_links(&self, task_id: Option<String>) -> Result<Vec<ItemLink>, CoreError> {
         db::item_links(&self.connection(), task_id.as_deref())
@@ -975,11 +996,11 @@ impl ProjectStore {
         *self.actor.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = actor;
     }
 
-    fn current_actor(&self) -> String {
+    pub(crate) fn current_actor(&self) -> String {
         self.actor.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
     }
 
-    fn connection(&self) -> MutexGuard<'_, Connection> {
+    pub(crate) fn connection(&self) -> MutexGuard<'_, Connection> {
         self.connection.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
@@ -1027,9 +1048,33 @@ fn record(
             new_value: new.into(),
             actor: actor.into(),
             outcome: String::new(),
+            seq: 0,
         },
         true,
     )
+}
+
+/// A history entry that keeps the raw values too (see `db::record_change_raw`).
+#[allow(clippy::too_many_arguments)]
+fn record_raw(
+    connection: &Connection,
+    task_id: &str,
+    field: &str,
+    (old, old_raw): (&str, serde_json::Value),
+    (new, new_raw): (&str, serde_json::Value),
+    actor: &str,
+) -> Result<(), CoreError> {
+    let change = TaskChange {
+        task_id: task_id.into(),
+        at: db::now_millis(),
+        field: field.into(),
+        old_value: old.into(),
+        new_value: new.into(),
+        actor: actor.into(),
+        outcome: String::new(),
+        seq: 0,
+    };
+    db::record_change_raw(connection, &change, &old_raw, &new_raw)
 }
 
 /// One history entry per field that changed.
@@ -1161,13 +1206,17 @@ fn record_edits(connection: &Connection, saved: &TaskItem, edited: &TaskItem, ac
         let name = |id: &Option<String>| {
             id.as_deref().and_then(|id| db::module(connection, id).ok()).map(|m| m.name).unwrap_or_default()
         };
-        record(connection, id, "module", &name(&saved.module_id), &name(&edited.module_id), actor)?;
+        let (from, to) =
+            ((&*name(&saved.module_id), json!(saved.module_id)), (&*name(&edited.module_id), json!(edited.module_id)));
+        record_raw(connection, id, "module", from, to, actor)?;
     }
     if saved.cycle_id != edited.cycle_id {
         let name = |id: &Option<String>| {
             id.as_deref().and_then(|id| db::cycle(connection, id).ok()).map(|c| c.name).unwrap_or_default()
         };
-        record(connection, id, "cycle", &name(&saved.cycle_id), &name(&edited.cycle_id), actor)?;
+        let (from, to) =
+            ((&*name(&saved.cycle_id), json!(saved.cycle_id)), (&*name(&edited.cycle_id), json!(edited.cycle_id)));
+        record_raw(connection, id, "cycle", from, to, actor)?;
     }
     Ok(())
 }
@@ -1274,7 +1323,7 @@ fn move_task(connection: &Connection, id: &str, lane_id: &str, index: u32, actor
     db::set_task_order(connection, &order)?;
     if from != lane.id {
         let old = db::lane(connection, &from).map(|lane| lane.name).unwrap_or_default();
-        record(connection, id, "status", &old, &lane.name, actor)?;
+        record_raw(connection, id, "status", (&old, json!(from)), (&lane.name, json!(lane.id)), actor)?;
     }
     end_claim_if_finished(connection, &moved, actor)?;
     db::task(connection, id)
@@ -2553,69 +2602,26 @@ mod tests {
     }
 
     #[test]
-    fn item_links_enforce_rules_track_blocked_state_and_export() {
-        let store = store();
-        let project = store.create_project("Website".into()).unwrap();
-        let todo = lane(&store, &project, TaskStatus::Todo);
-        let done = lane(&store, &project, TaskStatus::Done);
-        let a = store.create_task(todo.id.clone(), "A".into(), false).unwrap();
-        let b = store.create_task(todo.id.clone(), "B".into(), false).unwrap();
-        let c = store.create_task(todo.id.clone(), "C".into(), false).unwrap();
+    fn a_store_from_a_build_before_item_links_took_its_place_still_gets_them() {
+        let dir = std::env::temp_dir().join(format!("openboard-migrate-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("store.sqlite").to_string_lossy().into_owned();
+        let store = ProjectStore::open(path.clone()).unwrap();
+        let project = store.create_project("Web".into()).unwrap();
+        let device = db::device_id(&store.connection()).unwrap();
+        // That build ran the three sync migrations where `add_item_links` now is, and had no links.
+        let latest: i64 = store.connection().query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
+        store.connection().execute_batch("DROP TABLE item_link").unwrap();
+        store.connection().pragma_update(None, "user_version", latest - 2).unwrap();
+        drop(store);
 
-        // Self-links are refused.
-        assert!(matches!(
-            store.create_item_link(a.id.clone(), LinkKind::Blocks, Some(a.id.clone()), None),
-            Err(CoreError::InvalidInput { .. })
-        ));
-
-        // A blocks B, B blocks C.
-        let ab = store.create_item_link(a.id.clone(), LinkKind::Blocks, Some(b.id.clone()), None).unwrap();
-        let _bc = store.create_item_link(b.id.clone(), LinkKind::Blocks, Some(c.id.clone()), None).unwrap();
-        let rel = store.create_item_link(a.id.clone(), LinkKind::Relates, Some(c.id.clone()), None).unwrap();
-        let ev = store
-            .create_item_link(a.id.clone(), LinkKind::Evidence, None, Some("https://example.com/pr/1".into()))
-            .unwrap();
-
-        // Duplicate links and reverse relates are refused.
-        assert!(matches!(
-            store.create_item_link(a.id.clone(), LinkKind::Blocks, Some(b.id.clone()), None),
-            Err(CoreError::InvalidInput { .. })
-        ));
-        assert!(matches!(
-            store.create_item_link(c.id.clone(), LinkKind::Relates, Some(a.id.clone()), None),
-            Err(CoreError::InvalidInput { .. })
-        ));
-        // Blocks cycle (C -> A) is refused.
-        assert!(matches!(
-            store.create_item_link(c.id.clone(), LinkKind::Blocks, Some(a.id.clone()), None),
-            Err(CoreError::InvalidInput { .. })
-        ));
-
-        // B and C are blocked while A and B are open.
-        let mut blocked = store.blocked_task_ids(Some(project.id.clone())).unwrap();
-        blocked.sort();
-        let mut expected = vec![b.id.clone(), c.id.clone()];
-        expected.sort();
-        assert_eq!(blocked, expected);
-
-        // Moving A to Done unblocks B, while C stays blocked by B.
-        store.move_task(a.id.clone(), done.id.clone(), 0).unwrap();
-        assert_eq!(store.blocked_task_ids(Some(project.id.clone())).unwrap(), vec![c.id.clone()]);
-
-        // Archiving keeps links; export/import preserves them.
-        store.archive_task(b.id.clone()).unwrap();
-        assert!(store.item_links(Some(b.id.clone())).unwrap().iter().any(|l| l.id == ab.id));
-        let copy = ProjectStore::open(IN_MEMORY.into()).unwrap();
-        copy.import_json(store.export_json().unwrap(), ImportMode::Replace).unwrap();
-        assert_eq!(copy.item_links(None).unwrap().len(), 4);
-
-        // Deleting a link records history and removes it.
-        store.delete_item_link(rel.id.clone()).unwrap();
-        store.delete_item_link(ev.id.clone()).unwrap();
-        assert_eq!(store.item_links(Some(a.id.clone())).unwrap().len(), 1);
-        let history_fields: Vec<String> =
-            store.task_history(a.id.clone()).unwrap().into_iter().map(|h| h.field).collect();
-        assert!(history_fields.iter().any(|f| f == "links"));
+        let store = ProjectStore::open(path).unwrap();
+        let version: i64 = store.connection().query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
+        assert_eq!(version, latest);
+        assert!(store.item_links(None).unwrap().is_empty());
+        assert_eq!(db::device_id(&store.connection()).unwrap(), device);
+        assert_eq!(store.projects(false).unwrap()[0].id, project.id);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -2798,5 +2804,71 @@ mod tests {
             (deletes[0]["entity"].as_str(), deletes[0]["entity_id"].as_str()),
             (Some("project"), Some(first.id.as_str()))
         );
+    }
+
+    #[test]
+    fn item_links_enforce_rules_track_blocked_state_and_export() {
+        let store = store();
+        let project = store.create_project("Website".into()).unwrap();
+        let todo = lane(&store, &project, TaskStatus::Todo);
+        let done = lane(&store, &project, TaskStatus::Done);
+        let a = store.create_task(todo.id.clone(), "A".into(), false).unwrap();
+        let b = store.create_task(todo.id.clone(), "B".into(), false).unwrap();
+        let c = store.create_task(todo.id.clone(), "C".into(), false).unwrap();
+
+        // Self-links are refused.
+        assert!(matches!(
+            store.create_item_link(a.id.clone(), LinkKind::Blocks, Some(a.id.clone()), None),
+            Err(CoreError::InvalidInput { .. })
+        ));
+
+        // A blocks B, B blocks C.
+        let ab = store.create_item_link(a.id.clone(), LinkKind::Blocks, Some(b.id.clone()), None).unwrap();
+        let _bc = store.create_item_link(b.id.clone(), LinkKind::Blocks, Some(c.id.clone()), None).unwrap();
+        let rel = store.create_item_link(a.id.clone(), LinkKind::Relates, Some(c.id.clone()), None).unwrap();
+        let ev = store
+            .create_item_link(a.id.clone(), LinkKind::Evidence, None, Some("https://example.com/pr/1".into()))
+            .unwrap();
+
+        // Duplicate links and reverse relates are refused.
+        assert!(matches!(
+            store.create_item_link(a.id.clone(), LinkKind::Blocks, Some(b.id.clone()), None),
+            Err(CoreError::InvalidInput { .. })
+        ));
+        assert!(matches!(
+            store.create_item_link(c.id.clone(), LinkKind::Relates, Some(a.id.clone()), None),
+            Err(CoreError::InvalidInput { .. })
+        ));
+        // Blocks cycle (C -> A) is refused.
+        assert!(matches!(
+            store.create_item_link(c.id.clone(), LinkKind::Blocks, Some(a.id.clone()), None),
+            Err(CoreError::InvalidInput { .. })
+        ));
+
+        // B and C are blocked while A and B are open.
+        let mut blocked = store.blocked_task_ids(Some(project.id.clone())).unwrap();
+        blocked.sort();
+        let mut expected = vec![b.id.clone(), c.id.clone()];
+        expected.sort();
+        assert_eq!(blocked, expected);
+
+        // Moving A to Done unblocks B, while C stays blocked by B.
+        store.move_task(a.id.clone(), done.id.clone(), 0).unwrap();
+        assert_eq!(store.blocked_task_ids(Some(project.id.clone())).unwrap(), vec![c.id.clone()]);
+
+        // Archiving keeps links; export/import preserves them.
+        store.archive_task(b.id.clone()).unwrap();
+        assert!(store.item_links(Some(b.id.clone())).unwrap().iter().any(|l| l.id == ab.id));
+        let copy = ProjectStore::open(IN_MEMORY.into()).unwrap();
+        copy.import_json(store.export_json().unwrap(), ImportMode::Replace).unwrap();
+        assert_eq!(copy.item_links(None).unwrap().len(), 4);
+
+        // Deleting a link records history and removes it.
+        store.delete_item_link(rel.id.clone()).unwrap();
+        store.delete_item_link(ev.id.clone()).unwrap();
+        assert_eq!(store.item_links(Some(a.id.clone())).unwrap().len(), 1);
+        let history_fields: Vec<String> =
+            store.task_history(a.id.clone()).unwrap().into_iter().map(|h| h.field).collect();
+        assert!(history_fields.iter().any(|f| f == "links"));
     }
 }

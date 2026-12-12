@@ -236,6 +236,7 @@ fn dispatch(store: &ProjectStore, method: &str, args: &Value) -> Result<Result<V
         )),
         "archived_tasks" => to_json(store.archived_tasks(a.get("project_id")?)),
         "task_history" => to_json(store.task_history(a.get("task_id")?)),
+        "restore_change" => to_json(store.restore_change(a.get("change")?)),
 
         "item_links" => to_json(store.item_links(a.get("task_id")?)),
         "create_item_link" => to_json(store.create_item_link(
@@ -401,6 +402,10 @@ mod tests {
 
         let history = ok(call(&store, "task_history", &json!({ "task_id": saved["id"] })));
         assert!(history.as_array().unwrap().iter().any(|change| change["field"] == "priority"));
+        // Each entry carries its number; restoring the title entry sets that title again.
+        let seq = history.as_array().unwrap().iter().find(|change| change["field"] == "title").unwrap()["seq"].clone();
+        assert!(ok(call(&store, "restore_change", &json!({ "change": format!("t{seq}") }))).is_null());
+        assert!(call(&store, "restore_change", &json!({ "change": "t0" })).get("error").is_some());
 
         let exported = ok(call(&store, "export_json", &Value::Null));
         let fresh = self::store();

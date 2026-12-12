@@ -11,6 +11,7 @@ pub mod ffi;
 mod git;
 mod model;
 pub mod previous;
+mod restore;
 mod search;
 mod store;
 mod transfer;

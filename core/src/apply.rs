@@ -232,11 +232,11 @@ fn table(entity: &str) -> Result<&'static str, CoreError> {
     })
 }
 
-fn from_value<T: DeserializeOwned>(value: Value, what: &str) -> Result<T, CoreError> {
+pub(crate) fn from_value<T: DeserializeOwned>(value: Value, what: &str) -> Result<T, CoreError> {
     serde_json::from_value(value).map_err(|error| CoreError::invalid(format!("Not a valid {what}: {error}.")))
 }
 
-fn to_map<T: Serialize>(row: &T) -> Map<String, Value> {
+pub(crate) fn to_map<T: Serialize>(row: &T) -> Map<String, Value> {
     match serde_json::to_value(row) {
         Ok(Value::Object(map)) => map,
         _ => Map::new(),
@@ -244,7 +244,7 @@ fn to_map<T: Serialize>(row: &T) -> Map<String, Value> {
 }
 
 /// The row with one field replaced, read back as its type, so a wrong value is refused.
-fn with_field<T: Serialize + DeserializeOwned>(
+pub(crate) fn with_field<T: Serialize + DeserializeOwned>(
     row: &T,
     field: &str,
     value: &Value,
