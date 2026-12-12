@@ -171,10 +171,7 @@ private struct LaneColumn: View, @MainActor Equatable {
             drag.geometry.orders[lane.id, default: BoardDropLayout()].update(tasks.map(\.id))
         }
         .onDisappear {
-            drag.geometry.orders[lane.id] = nil
-            drag.geometry.viewports[lane.id] = nil
-            drag.geometry.placeholders[lane.id] = nil
-            drag.geometry.lanes[lane.id] = nil
+            drag.removedLane(lane.id, model: model)
         }
     }
 
@@ -255,6 +252,7 @@ private struct LaneColumn: View, @MainActor Equatable {
     private func placeholder(slot: Int) -> some View {
         LanePlaceholder(model: model, drag: drag, laneID: lane.id, slot: slot,
                         height: dragging?.height, space: placeholderSpace)
+            .id(slot)
     }
 
 }
@@ -287,6 +285,7 @@ private struct LaneCardRow: View, @MainActor Equatable {
             if let slot = placeholderSlot {
                 LanePlaceholder(model: model, drag: drag, laneID: laneID, slot: slot,
                                 height: placeholderHeight, space: placeholderSpace)
+                    .id(slot)
                     .padding(.bottom, spacing)
             }
             BoardCard(model: model, task: task, drag: drag, laneID: laneID,
@@ -304,19 +303,29 @@ private struct LanePlaceholder: View {
     let slot: Int
     let height: CGFloat?
     let space: Namespace.ID
+    @ViewState private var measurementID = UUID()
 
     var body: some View {
         DropPlaceholder(height: height)
-            .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(Board.space)) } action: {
-                drag.measuredPlaceholder($0, targetKey: laneID, slot: slot, model: model)
-            }
-            .onDisappear {
-                if drag.geometry.placeholders[laneID]?.slot == slot {
-                    drag.geometry.placeholders[laneID] = nil
+            .background {
+                GeometryReader { proxy in
+                    Color.clear.onAppear {
+                        // A last-slot placeholder can return with an identical frame. SwiftUI
+                        // need not emit onGeometryChange again, but its registration was removed.
+                        measurementID = UUID()
+                        drag.geometry.registerPlaceholder(laneID: laneID, slot: slot, owner: measurementID)
+                        drag.measuredPlaceholder(proxy.frame(in: .named(Board.space)),
+                            laneID: laneID, slot: slot, owner: measurementID, model: model)
+                    }
                 }
             }
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(Board.space)) } action: {
+                drag.measuredPlaceholder($0, laneID: laneID, slot: slot, owner: measurementID, model: model)
+            }
+            .onDisappear {
+                drag.removedPlaceholder(laneID: laneID, owner: measurementID, model: model)
+            }
             .matchedGeometryEffect(id: "placeholder", in: space)
-            .id(slot)
     }
 }
 
@@ -926,6 +935,7 @@ private struct SwimlaneCell: View, @MainActor Equatable {
                     height: dragging?.height,
                     space: placeholderSpace
                 )
+                .id(dropSlot)
                 .padding(.bottom, spacing)
             }
             if tasks.isEmpty && dropSlot == nil {
@@ -959,10 +969,7 @@ private struct SwimlaneCell: View, @MainActor Equatable {
         }
         .onDisappear {
             drag.geometry.cellMeta[cellKey] = nil
-            drag.geometry.orders[cellKey] = nil
-            drag.geometry.viewports[cellKey] = nil
-            drag.geometry.placeholders[cellKey] = nil
-            drag.geometry.lanes[cellKey] = nil
+            drag.removedLane(cellKey, model: model)
             drag.geometry.removeContentOrigin(laneID: cellKey)
         }
     }
