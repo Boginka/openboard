@@ -160,7 +160,7 @@ pub(crate) fn import(connection: &mut Connection, json: &str, mode: ImportMode) 
         .map_err(|error| CoreError::import(format!("This is not an OpenBoard export file ({error}).")))?;
     validate(&file)?;
 
-    let transaction = connection.transaction()?;
+    let transaction = db::write(connection)?;
     if mode == ImportMode::Replace {
         record_replaced(&transaction, &file)?;
         transaction.execute_batch(

@@ -56,6 +56,10 @@ pub fn run(mut args: Vec<String>) -> i32 {
             store.set_actor(cli_actor());
             apply_stdin(&store)
         }
+        Command::Batch => {
+            store.set_actor(cli_actor());
+            batch_stdin(&store)
+        }
         Command::Help | Command::Refused(_) => 0,
     }
 }
@@ -82,6 +86,30 @@ fn apply_stdin(store: &std::sync::Arc<ProjectStore>) -> i32 {
     answer["device"] = serde_json::json!(store.device().unwrap_or_default());
     println!("{}", serde_json::to_string_pretty(&answer).unwrap_or_default());
     0
+}
+
+/// `openboard batch`: tool calls on stdin, one JSON object per line, run in one transaction; prints
+/// every call's answer in order, or the first failure with nothing saved.
+fn batch_stdin(store: &std::sync::Arc<ProjectStore>) -> i32 {
+    let mut calls = Vec::new();
+    for (index, line) in std::io::stdin().lock().lines().enumerate() {
+        let Ok(line) = line else { return fail("Couldn't read the calls from stdin.") };
+        if line.trim().is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<Value>(&line) {
+            Ok(call) => calls.push(call),
+            Err(error) => return fail(&format!("Line {} isn't JSON ({error}). Nothing was saved.", index + 1)),
+        }
+    }
+    match agent::run_batch(store, &calls) {
+        Ok(answers) => {
+            let answer = serde_json::json!({ "calls": answers.len(), "answers": answers });
+            println!("{}", serde_json::to_string_pretty(&answer).unwrap_or_default());
+            0
+        }
+        Err(error) => fail(&error.to_string()),
+    }
 }
 
 fn print_changes(store: &std::sync::Arc<ProjectStore>, mut since: i64, follow: bool, skip_device: &str) -> i32 {

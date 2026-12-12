@@ -1400,6 +1400,39 @@ pub(crate) fn create_version_one_schema(conn: &Connection) -> Result<(), CoreErr
 
 /// Runs `write` in a write transaction: the caller's, or one of its own that takes the lock first.
 /// A write and its feed rows land together, and two connections never hand out the same clock.
+/// A store method's write: its own `BEGIN IMMEDIATE` transaction, or, when one is open already
+/// (`openboard batch`), a savepoint inside it, so the method's changes go or stay together and the
+/// batch's go or stay as one. Dropped without `commit`, it rolls back either way.
+pub(crate) enum Write<'a> {
+    Top(rusqlite::Transaction<'a>),
+    Nested(rusqlite::Savepoint<'a>),
+}
+
+impl Write<'_> {
+    pub(crate) fn commit(self) -> Result<(), CoreError> {
+        match self {
+            Write::Top(transaction) => transaction.commit()?,
+            Write::Nested(savepoint) => savepoint.commit()?,
+        }
+        Ok(())
+    }
+}
+
+impl std::ops::Deref for Write<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        match self {
+            Write::Top(transaction) => transaction,
+            Write::Nested(savepoint) => savepoint,
+        }
+    }
+}
+
+pub(crate) fn write(conn: &mut Connection) -> Result<Write<'_>, CoreError> {
+    Ok(if conn.is_autocommit() { Write::Top(conn.transaction()?) } else { Write::Nested(conn.savepoint()?) })
+}
+
 pub(crate) fn in_write<T>(conn: &Connection, write: impl FnOnce() -> Result<T, CoreError>) -> Result<T, CoreError> {
     if !conn.is_autocommit() {
         return write();

@@ -71,6 +71,10 @@ openboard changes [--since SEQ] [--follow] [--skip-device ID]
 openboard apply < CHANGES                           apply change lines from another device: per
                                                     field the newest edit wins, older ones are kept
                                                     in History
+openboard batch < CALLS                             many calls, one transaction: JSON lines like
+                                                    {"tool": "update_task", "args": {"id": "WEB-12", …}};
+                                                    "$1.id" is call 1's answer's id; the first failure
+                                                    saves nothing (no delete, export, or import)
 openboard mcp                                       run as an MCP server on stdin and stdout
 ```
 

@@ -59,7 +59,7 @@ impl ProjectStore {
         let name = required_text(&draft.name, "Project name")?;
         let theme_colors = normalized_theme_colors(&draft.theme_colors)?;
         let mut connection = self.connection();
-        let transaction = connection.transaction()?;
+        let transaction = db::write(&mut connection)?;
         let id = db::new_id();
         let key = if draft.key.trim().is_empty() {
             db::unique_key(&transaction, &suggested_key(&name), &id)?
@@ -131,7 +131,7 @@ impl ProjectStore {
     ) -> Result<Project, CoreError> {
         let repository = repository_path(repository)?;
         let mut connection = self.connection();
-        let transaction = connection.transaction()?;
+        let transaction = db::write(&mut connection)?;
         let saved = updated_project(&transaction, project)?;
         for label in labels {
             if db::label(&transaction, &label.id)?.project_id != saved.id {
@@ -151,7 +151,7 @@ impl ProjectStore {
     /// their place after them.
     pub fn move_project(&self, id: String, index: u32) -> Result<Vec<Project>, CoreError> {
         let mut connection = self.connection();
-        let transaction = connection.transaction()?;
+        let transaction = db::write(&mut connection)?;
         let project = db::project(&transaction, &id)?;
         if project.archived {
             return Err(CoreError::invalid("Archived projects are not in the sidebar."));
@@ -191,7 +191,7 @@ impl ProjectStore {
     /// Replaces the task's labels. Every label must belong to the task's project.
     pub fn set_task_labels(&self, task_id: String, label_ids: Vec<String>) -> Result<TaskItem, CoreError> {
         let mut connection = self.connection();
-        let transaction = connection.transaction()?;
+        let transaction = db::write(&mut connection)?;
         let task = db::task(&transaction, &task_id)?;
         for label_id in &label_ids {
             if db::label(&transaction, label_id)?.project_id != task.project_id {
@@ -255,7 +255,7 @@ impl ProjectStore {
             return Err(CoreError::invalid("A project has a single backlog."));
         }
         let mut connection = self.connection();
-        let transaction = connection.transaction()?;
+        let transaction = db::write(&mut connection)?;
         if !db::project_exists(&transaction, &project_id)? {
             return Err(CoreError::not_found(&project_id));
         }
@@ -285,7 +285,7 @@ impl ProjectStore {
     /// Changes what a lane means (To Do, In Progress, Done) and updates every task in it.
     pub fn set_lane_status(&self, id: String, status: TaskStatus) -> Result<Lane, CoreError> {
         let mut connection = self.connection();
-        let transaction = connection.transaction()?;
+        let transaction = db::write(&mut connection)?;
         let lane = db::lane(&transaction, &id)?;
         if lane.status == TaskStatus::Backlog || status == TaskStatus::Backlog {
             return Err(CoreError::invalid(
@@ -307,7 +307,7 @@ impl ProjectStore {
     /// Moves a board lane to `index` among the board lanes (the backlog is not counted).
     pub fn move_lane(&self, id: String, index: u32) -> Result<Vec<Lane>, CoreError> {
         let mut connection = self.connection();
-        let transaction = connection.transaction()?;
+        let transaction = db::write(&mut connection)?;
         let lane = db::lane(&transaction, &id)?;
         if lane.status == TaskStatus::Backlog {
             return Err(CoreError::invalid("The backlog is not on the board."));
@@ -329,7 +329,7 @@ impl ProjectStore {
         let mut connection = self.connection();
         // Read the lanes and their tasks inside the transaction, so a task an agent moves into this
         // lane meanwhile moves out with the rest instead of going with the lane.
-        let transaction = connection.transaction()?;
+        let transaction = db::write(&mut connection)?;
         let lane = db::lane(&transaction, &id)?;
         if lane.status == TaskStatus::Backlog {
             return Err(CoreError::invalid("The backlog can't be deleted."));
@@ -396,7 +396,7 @@ impl ProjectStore {
     pub fn create_task(&self, lane_id: String, title: String, at_top: bool) -> Result<TaskItem, CoreError> {
         let title = required_text(&title, "Task title")?;
         let mut connection = self.connection();
-        let transaction = connection.transaction()?;
+        let transaction = db::write(&mut connection)?;
         let lane = db::lane(&transaction, &lane_id)?;
         let mut order = db::task_ids_in_lane(&transaction, &lane.id)?;
         let task = TaskItem {
@@ -448,7 +448,7 @@ impl ProjectStore {
     /// the board, the command) to a field this editor didn't touch stays.
     pub fn update_task_from(&self, base: TaskItem, edited: TaskItem) -> Result<TaskItem, CoreError> {
         let mut handle = self.connection();
-        let transaction = handle.transaction()?;
+        let transaction = db::write(&mut handle)?;
         let saved = db::task(&transaction, &edited.id)?;
         // A commit id and its timestamp travel together: the editor linked another commit or it didn't.
         let commit_changed = edited.commit_id != base.commit_id || edited.commit_date != base.commit_date;
@@ -579,7 +579,7 @@ impl ProjectStore {
     /// Puts the task at `index` in `lane_id` (counted without the task itself); its status follows the lane.
     pub fn move_task(&self, id: String, lane_id: String, index: u32) -> Result<TaskItem, CoreError> {
         let mut connection = self.connection();
-        let transaction = connection.transaction()?;
+        let transaction = db::write(&mut connection)?;
         let moved = move_task(&transaction, &id, &lane_id, index, &self.current_actor())?;
         transaction.commit()?;
         Ok(moved)
@@ -588,7 +588,7 @@ impl ProjectStore {
     /// Moves the task to the top of the first lane with `status` in its project.
     pub fn set_task_status(&self, id: String, status: TaskStatus) -> Result<TaskItem, CoreError> {
         let mut connection = self.connection();
-        let transaction = connection.transaction()?;
+        let transaction = db::write(&mut connection)?;
         let task = db::task(&transaction, &id)?;
         let actor = self.current_actor();
         if task.status == status {
@@ -620,7 +620,7 @@ impl ProjectStore {
     /// Pins a task, cycle, or module to the end of its project's pins. Pinning twice keeps one pin.
     pub fn pin_item(&self, kind: PinKind, item_id: String) -> Result<Pin, CoreError> {
         let mut connection = self.connection();
-        let transaction = connection.transaction()?;
+        let transaction = db::write(&mut connection)?;
         if let Some(pin) = db::pin_for_item(&transaction, kind, &item_id)? {
             return Ok(pin);
         }
@@ -641,7 +641,7 @@ impl ProjectStore {
     /// Moves a pin to `index` among its project's pins and returns them in the new order.
     pub fn move_pin(&self, id: String, index: u32) -> Result<Vec<Pin>, CoreError> {
         let mut connection = self.connection();
-        let transaction = connection.transaction()?;
+        let transaction = db::write(&mut connection)?;
         let all = db::pins(&transaction, None)?;
         let pin = all.iter().find(|pin| pin.id == id).cloned().ok_or_else(|| CoreError::not_found(&id))?;
         let mut order: Vec<String> = all
@@ -660,7 +660,7 @@ impl ProjectStore {
     /// stays and notes the archive.
     pub fn archive_task(&self, id: String) -> Result<TaskItem, CoreError> {
         let mut connection = self.connection();
-        let transaction = connection.transaction()?;
+        let transaction = db::write(&mut connection)?;
         let task = db::task(&transaction, &id)?;
         if task.archived_at.is_some() {
             return Ok(task);
@@ -679,7 +679,7 @@ impl ProjectStore {
     /// Puts an archived task back on the board, in the lane it left.
     pub fn restore_task(&self, id: String) -> Result<TaskItem, CoreError> {
         let mut connection = self.connection();
-        let transaction = connection.transaction()?;
+        let transaction = db::write(&mut connection)?;
         let task = db::task(&transaction, &id)?;
         if task.archived_at.is_none() {
             return Ok(task);
@@ -715,7 +715,7 @@ impl ProjectStore {
         let agent = normalize_agent(&agent)?;
         let claim = claim.map(|key| normalize_claim_key(&key)).transpose()?;
         let mut connection = self.connection();
-        let transaction = connection.transaction()?;
+        let transaction = db::write(&mut connection)?;
         let task = db::task(&transaction, &id)?;
         let name = task_name(&transaction, &task);
         if task.archived_at.is_some() {
@@ -765,7 +765,7 @@ impl ProjectStore {
         let agent = agent.map(|agent| normalize_agent(&agent)).transpose()?;
         let claim = claim.map(|key| normalize_claim_key(&key)).transpose()?;
         let mut connection = self.connection();
-        let transaction = connection.transaction()?;
+        let transaction = db::write(&mut connection)?;
         let task = db::task(&transaction, &id)?;
         if !task.agent_session.holds() {
             return Ok(task);
@@ -792,7 +792,7 @@ impl ProjectStore {
         let agent = agent.map(|agent| normalize_agent(&agent)).transpose()?;
         let claim = claim.map(|key| normalize_claim_key(&key)).transpose()?;
         let mut connection = self.connection();
-        let transaction = connection.transaction()?;
+        let transaction = db::write(&mut connection)?;
         let task = db::task(&transaction, &id)?;
         if !task.agent_session.holds() {
             let name = task_name(&transaction, &task);
@@ -846,7 +846,7 @@ impl ProjectStore {
         target_ref: Option<String>,
     ) -> Result<ItemLink, CoreError> {
         let mut connection = self.connection();
-        let transaction = connection.transaction()?;
+        let transaction = db::write(&mut connection)?;
         db::task(&transaction, &source_item)?;
 
         let (target_item, target_ref, label) = match kind {
@@ -903,7 +903,7 @@ impl ProjectStore {
     /// Removes a link by id and notes it in the source task's history.
     pub fn delete_item_link(&self, id: String) -> Result<(), CoreError> {
         let mut connection = self.connection();
-        let transaction = connection.transaction()?;
+        let transaction = db::write(&mut connection)?;
         let link = db::item_link(&transaction, &id)?;
         let label = match link.kind {
             LinkKind::Blocks | LinkKind::Relates => {
@@ -1110,7 +1110,7 @@ impl ProjectStore {
 
     pub(crate) fn update_task_fields(&self, task: TaskItem, update_commit: bool) -> Result<TaskItem, CoreError> {
         let mut handle = self.connection();
-        let transaction = handle.transaction()?;
+        let transaction = db::write(&mut handle)?;
         let saved = db::task(&transaction, &task.id)?;
         let edited = write_task_edit(&transaction, &saved, task, update_commit, &self.current_actor())?;
         transaction.commit()?;

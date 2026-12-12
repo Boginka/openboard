@@ -283,6 +283,73 @@ pub const TOOLS: &[Tool] = &[
     },
 ];
 
+/// `openboard batch`: many tool calls in one process and one transaction, so a connector's 500
+/// changes are one write. Each call is `{"tool": "update_task", "args": {…}}`. A string argument
+/// `"$2.id"` is field `id` of call 2's answer (calls count from 1), so a call can use what an
+/// earlier one made. The first call that fails undoes them all and names its place; nothing is
+/// saved. Deletes, export, and import aren't batched.
+pub fn run_batch(store: &Arc<ProjectStore>, calls: &[Value]) -> Result<Vec<Value>, CoreError> {
+    store.connection().execute_batch("BEGIN IMMEDIATE")?;
+    let mut answers: Vec<Value> = Vec::with_capacity(calls.len());
+    for (index, call_line) in calls.iter().enumerate() {
+        let answer = batch_call(store, call_line, &answers);
+        match answer {
+            Ok(answer) => answers.push(answer),
+            Err(error) => {
+                let _ = store.connection().execute_batch("ROLLBACK");
+                let tool = call_line.get("tool").and_then(Value::as_str).unwrap_or("?");
+                return Err(CoreError::invalid(format!("Call {} ({tool}): {error} Nothing was saved.", index + 1)));
+            }
+        }
+    }
+    if let Err(error) = store.connection().execute_batch("COMMIT") {
+        let _ = store.connection().execute_batch("ROLLBACK");
+        return Err(error.into());
+    }
+    Ok(answers)
+}
+
+fn batch_call(store: &Arc<ProjectStore>, line: &Value, answers: &[Value]) -> Result<Value, CoreError> {
+    let tool = line
+        .get("tool")
+        .and_then(Value::as_str)
+        .ok_or_else(|| CoreError::invalid("Each line is {\"tool\": …, \"args\": {…}}."))?;
+    if ["delete_task", "export_data", "import_data"].contains(&tool) {
+        return Err(CoreError::invalid(format!(
+            "'{tool}' isn't batched: archive instead of deleting, and export or import on their own."
+        )));
+    }
+    let mut args = line.get("args").cloned().unwrap_or_else(|| json!({}));
+    if !args.is_object() {
+        return Err(CoreError::invalid("'args' is an object."));
+    }
+    fill_references(&mut args, answers)?;
+    call(store, tool, &args)
+}
+
+/// Replaces each string `"$N.field"` (or `"$N.a.b"`) with that field of call N's answer.
+fn fill_references(value: &mut Value, answers: &[Value]) -> Result<(), CoreError> {
+    match value {
+        Value::Array(items) => items.iter_mut().try_for_each(|item| fill_references(item, answers)),
+        Value::Object(map) => map.values_mut().try_for_each(|item| fill_references(item, answers)),
+        Value::String(text) => {
+            let Some((number, path)) = text.strip_prefix('$').and_then(|rest| rest.split_once('.')) else {
+                return Ok(());
+            };
+            let Ok(number) = number.parse::<usize>() else { return Ok(()) };
+            let answer = number
+                .checked_sub(1)
+                .and_then(|index| answers.get(index))
+                .ok_or_else(|| CoreError::invalid(format!("'{text}' names a call that hasn't run before this one.")))?;
+            let found = path.split('.').try_fold(answer, |found, key| found.get(key));
+            *value =
+                found.cloned().ok_or_else(|| CoreError::invalid(format!("Call {number}'s answer has no {path}.")))?;
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Runs one tool. `delete_task` is here too, for the command; MCP clients don't see it.
 pub fn call(store: &Arc<ProjectStore>, tool: &str, args: &Value) -> Result<Value, CoreError> {
     let args = Args(args.as_object().cloned().unwrap_or_default());
@@ -1163,6 +1230,8 @@ pub enum Command {
     },
     /// Change lines from another device or a connector, read from stdin.
     Apply,
+    /// Tool calls as JSON lines on stdin, run in one transaction.
+    Batch,
     /// Delete needs `--yes`; without it the command explains instead.
     Refused(String),
 }
@@ -1424,6 +1493,16 @@ pub fn parse_command(args: &[String]) -> Result<Command, CoreError> {
             }
             return Ok(Command::Apply);
         }
+        "batch" => {
+            exactly(0, "batch < CALLS (JSON lines: {\"tool\": \"update_task\", \"args\": {…}})")?;
+            if let Some(other) = options.keys().next() {
+                return Err(CoreError::invalid(format!(
+                    "Unexpected --{}. Usage: openboard batch < CALLS",
+                    other.replace('_', "-")
+                )));
+            }
+            return Ok(Command::Batch);
+        }
         "export" => {
             if let Some(extra) = positional.get(1) {
                 return Err(CoreError::invalid(format!(
@@ -1478,6 +1557,53 @@ mod tests {
 
     fn run(store: &Arc<ProjectStore>, tool: &str, args: Value) -> Result<Value, CoreError> {
         call(store, tool, &args)
+    }
+
+    #[test]
+    fn a_batch_saves_every_call_or_none() {
+        let store = store();
+        let calls = [
+            json!({ "tool": "create_task", "args": { "project": "WEB", "title": "From GitHub", "labels": ["Bug"] } }),
+            json!({ "tool": "connect_task", "args": { "id": "$1.id", "connector": "github", "outside_id": "o/r#1" } }),
+            json!({ "tool": "update_task", "args": { "id": "$1.id", "priority": "high" } }),
+            json!({ "tool": "get_task", "args": { "id": "$1.id" } }),
+        ];
+        let answers = run_batch(&store, &calls).unwrap();
+        assert_eq!(answers.len(), 4);
+        assert_eq!(answers[0]["id"], "WEB-1");
+        // A later call sees what earlier ones wrote, inside the one transaction.
+        assert_eq!(
+            (&answers[3]["priority"], &answers[3]["outside_links"][0]["outside_id"]),
+            (&json!("high"), &json!("o/r#1"))
+        );
+        assert_eq!(store.outside_links(None, None).unwrap().len(), 1);
+
+        // The second call fails: the first is undone too, and the store takes writes again.
+        let calls = [
+            json!({ "tool": "create_task", "args": { "project": "WEB", "title": "Second" } }),
+            json!({ "tool": "connect_task", "args": { "id": "$1.id", "connector": "github", "outside_id": "o/r#1" } }),
+        ];
+        let error = run_batch(&store, &calls).unwrap_err().to_string();
+        assert!(error.contains("Call 2 (connect_task)") && error.contains("Nothing was saved"), "{error}");
+        let open = run(&store, "list_tasks", json!({ "project": "WEB" })).unwrap();
+        assert_eq!(open.as_array().unwrap().len(), 1);
+        run(&store, "create_task", json!({ "project": "WEB", "title": "After" })).unwrap();
+
+        for (calls, expected) in [
+            (vec![json!({ "tool": "delete_task", "args": { "id": "WEB-1" } })], "isn't batched"),
+            (vec![json!({ "args": {} })], "Each line"),
+            (vec![json!({ "tool": "get_task", "args": { "id": "$2.id" } })], "hasn't run"),
+            (
+                vec![json!({ "tool": "list_projects" }), json!({ "tool": "get_task", "args": { "id": "$1.nope" } })],
+                "no nope",
+            ),
+        ] {
+            let error = run_batch(&store, &calls).unwrap_err().to_string();
+            assert!(error.contains(expected), "{error}");
+        }
+        assert!(run_batch(&store, &[]).unwrap().is_empty());
+        assert_eq!(parse_command(&argv("batch")).unwrap(), Command::Batch);
+        assert!(parse_command(&argv("batch|--yes")).is_err());
     }
 
     #[test]
