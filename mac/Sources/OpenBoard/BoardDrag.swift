@@ -259,12 +259,16 @@ final class BoardDrag: NSObject {
                 return
             }
             cancelDropRecovery()
-            let others = otherCards(inTargetKey: targetKey, lane: lane, without: task.id, model: model)
+            let others = otherCards(inTargetKey: targetKey, lane: lane,
+                                    excluding: dragging.sourceTargetKey == targetKey ? task.id : nil,
+                                    model: model)
             let all = model.tasks(in: lane).filter { $0.id != task.id }
             let index: Int
             if target.slot < others.count {
-                index = all.firstIndex { $0.id == others[target.slot].id } ?? all.count
-            } else if let last = others.last, let lastIndex = all.firstIndex(where: { $0.id == last.id }) {
+                let anchor = others[target.slot...].first { $0.id != task.id }
+                index = anchor.flatMap { item in all.firstIndex { $0.id == item.id } } ?? all.count
+            } else if let last = others.last(where: { $0.id != task.id }),
+                      let lastIndex = all.firstIndex(where: { $0.id == last.id }) {
                 index = lastIndex + 1
             } else {
                 index = all.count
@@ -582,7 +586,7 @@ final class BoardDrag: NSObject {
         return max(-1, min(1, depth)) * maxScrollSpeed
     }
 
-    private func otherCards(inTargetKey targetKey: String, lane: Lane, without taskID: String?, model: AppModel) -> [TaskItem] {
+    private func otherCards(inTargetKey targetKey: String, lane: Lane, excluding taskID: String?, model: AppModel) -> [TaskItem] {
         let ids = geometry.orders[targetKey]?.ids ?? []
         let byID = Dictionary(uniqueKeysWithValues: model.tasks(in: lane).map { ($0.id, $0) })
         return ids.compactMap { $0 == taskID ? nil : byID[$0] }
