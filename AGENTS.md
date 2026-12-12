@@ -64,10 +64,16 @@ openboard export [FILE] [--project WEB]             all data, or one project, as
                                                     (printed when there is no FILE)
 openboard import FILE [--replace --yes]             add an export file's items (same ids are
                                                     overwritten); --replace deletes everything first
-openboard changes [--since SEQ] [--follow] [--skip-device ID]
+openboard changes [--since SEQ] [--follow] [--skip-device ID] [--connector NAME]
                                                     every change after SEQ, one JSON line each
                                                     (--follow keeps printing new ones; leave out
-                                                    what device ID made), for sync and connectors
+                                                    what device ID made), for sync and connectors;
+                                                    --connector starts at its saved position and
+                                                    leaves out its own writes (OPENBOARD_ACTOR=NAME)
+openboard connector-state github [--position SEQ] [--set KEY=VALUE]… [--unset KEY]… [--clear]
+                                                    what a connector keeps on this device: its place
+                                                    in the feed and small values (not synced or
+                                                    exported); in a batch it saves with the writes
 openboard apply < CHANGES                           apply change lines from another device: per
                                                     field the newest edit wins, older ones are kept
                                                     in History

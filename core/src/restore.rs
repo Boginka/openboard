@@ -376,7 +376,7 @@ mod tests {
     }
 
     fn sync(from: &ProjectStore, to: &ProjectStore) -> crate::apply::Summary {
-        let lines = from.changes_for(0, 100_000, &to.device().unwrap()).unwrap();
+        let lines = from.changes_for(0, 100_000, &to.device().unwrap(), "").unwrap();
         to.apply_changes(&lines).unwrap()
     }
 

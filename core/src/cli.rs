@@ -51,7 +51,18 @@ pub fn run(mut args: Vec<String>) -> i32 {
                 Err(error) => fail(&error.to_string()),
             }
         }
-        Command::Changes { since, follow, skip_device } => print_changes(&store, since, follow, &skip_device),
+        Command::Changes { since, follow, skip_device, connector } => {
+            // A connector starts where it saved its place, unless --since says otherwise.
+            let since = match since {
+                Some(since) => since,
+                None if connector.is_empty() => 0,
+                None => match store.connector_state(connector.clone()) {
+                    Ok(state) => state.get("position").and_then(|value| value.parse().ok()).unwrap_or(0),
+                    Err(error) => return fail(&error.to_string()),
+                },
+            };
+            print_changes(&store, since, follow, &skip_device, &connector)
+        }
         Command::Apply => {
             store.set_actor(cli_actor());
             apply_stdin(&store)
@@ -112,12 +123,18 @@ fn batch_stdin(store: &std::sync::Arc<ProjectStore>) -> i32 {
     }
 }
 
-fn print_changes(store: &std::sync::Arc<ProjectStore>, mut since: i64, follow: bool, skip_device: &str) -> i32 {
+fn print_changes(
+    store: &std::sync::Arc<ProjectStore>,
+    mut since: i64,
+    follow: bool,
+    skip_device: &str,
+    connector: &str,
+) -> i32 {
     const BATCH: u32 = 500;
     let mut stdout = std::io::stdout();
     let mut version = store.data_version().unwrap_or_default();
     loop {
-        let lines = match store.changes_for(since, BATCH, skip_device) {
+        let lines = match store.changes_for(since, BATCH, skip_device, connector) {
             Ok(lines) => lines,
             Err(error) => return fail(&error.to_string()),
         };

@@ -379,6 +379,7 @@ pub fn call(store: &Arc<ProjectStore>, tool: &str, args: &Value) -> Result<Value
         // Connector links are on the command only until connectors get permissions; agents see
         // them read-only in `get_task`.
         "connect_task" => connect_task(store, &args),
+        "connector_state" => connector_state(store, &args),
         "list_connections" => list_connections(store, &args),
         "set_connection_state" => set_connection_state(store, &args),
         "disconnect_task" => {
@@ -1052,6 +1053,50 @@ fn connection_json(store: &ProjectStore, link: &OutsideLink) -> Result<Value, Co
     }))
 }
 
+/// Reads or changes what a connector keeps on this device. `set` is an object, or `KEY=VALUE`
+/// texts from the command, where a value that isn't JSON is taken as text. Answers with the state.
+fn connector_state(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
+    let connector = args.required("connector")?;
+    let mut set = std::collections::HashMap::new();
+    let text_value = |value: &str| match serde_json::from_str::<Value>(value) {
+        Ok(_) => value.to_string(),
+        Err(_) => Value::String(value.to_string()).to_string(),
+    };
+    match args.0.get("set") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(map)) => set.extend(map.iter().map(|(key, value)| (key.clone(), value.to_string()))),
+        Some(Value::Array(items)) => {
+            for item in items {
+                let pair = item
+                    .as_str()
+                    .and_then(|text| text.split_once('='))
+                    .ok_or_else(|| CoreError::invalid(format!("--set takes KEY=VALUE, not {item}.")))?;
+                set.insert(pair.0.trim().to_string(), text_value(pair.1));
+            }
+        }
+        Some(_) => return Err(CoreError::invalid("'set' is an object of keys and values.")),
+    }
+    if let Some(position) = args.0.get("position").filter(|value| !value.is_null()) {
+        let seq = match position {
+            Value::String(text) => text.trim().parse::<i64>().ok(),
+            other => other.as_i64(),
+        };
+        let seq = seq.ok_or_else(|| CoreError::invalid("'position' is a change number (`seq`), 0 or more."))?;
+        set.insert("position".into(), seq.to_string());
+    }
+    let unset = args.list("unset").unwrap_or_default();
+    let clear = args.flag("clear");
+    let state = if set.is_empty() && unset.is_empty() && !clear {
+        store.connector_state(connector.clone())?
+    } else {
+        store.set_connector_state(connector.clone(), set, unset, clear)?
+    };
+    let mut values: Map<String, Value> =
+        state.into_iter().map(|(key, value)| (key, serde_json::from_str(&value).unwrap_or(Value::Null))).collect();
+    let position = values.remove("position").unwrap_or(json!(0));
+    Ok(json!({ "connector": normalize_agent(&connector)?, "position": position, "values": values }))
+}
+
 fn connect_task(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
     let (_, task) = find_task(store, &args.required("id")?)?;
     let url = args.text("url").unwrap_or_default();
@@ -1222,11 +1267,13 @@ pub enum Command {
     Mcp,
     Tool(&'static str, Value),
     /// The change feed as JSON lines, from after `since`, without what `skip_device` made; `follow`
-    /// keeps printing new ones.
+    /// keeps printing new ones. With `connector`, it starts from that connector's saved position
+    /// (unless `since` is given) and leaves out what the connector wrote itself.
     Changes {
-        since: i64,
+        since: Option<i64>,
         follow: bool,
         skip_device: String,
+        connector: String,
     },
     /// Change lines from another device or a connector, read from stdin.
     Apply,
@@ -1255,7 +1302,7 @@ pub fn parse_command(args: &[String]) -> Result<Command, CoreError> {
         if let Some(name) = arg.strip_prefix("--") {
             let key = name.replace('-', "_");
             match key.as_str() {
-                "all" | "top" | "yes" | "archived" | "force" | "replace" | "follow" | "blocked" => {
+                "all" | "top" | "yes" | "archived" | "force" | "replace" | "follow" | "blocked" | "clear" => {
                     options.insert(key, json!(true));
                 }
                 "no_due" => {
@@ -1279,7 +1326,12 @@ pub fn parse_command(args: &[String]) -> Result<Command, CoreError> {
                         "remove_label" => "remove_labels".to_string(),
                         _ => key,
                     };
-                    if key.ends_with("labels") {
+                    if key == "set" || key == "unset" {
+                        let list = options.entry(key).or_insert_with(|| json!([]));
+                        if let Some(items) = list.as_array_mut() {
+                            items.push(json!(value));
+                        }
+                    } else if key.ends_with("labels") {
                         let list = options.entry(key).or_insert_with(|| json!([]));
                         if let Some(items) = list.as_array_mut() {
                             items.extend(value.split(',').map(|part| json!(part.trim())));
@@ -1459,14 +1511,19 @@ pub fn parse_command(args: &[String]) -> Result<Command, CoreError> {
             "delete_task"
         }
         "changes" => {
-            exactly(0, "changes [--since SEQ] [--follow] [--skip-device ID]")?;
+            exactly(0, "changes [--since SEQ] [--follow] [--skip-device ID] [--connector NAME]")?;
             let since = match options.get("since").and_then(Value::as_str) {
-                Some(text) => text
-                    .parse::<i64>()
-                    .ok()
-                    .filter(|seq| *seq >= 0)
-                    .ok_or_else(|| CoreError::invalid("--since takes a change number (`seq`), 0 or more."))?,
-                None => 0,
+                Some(text) => Some(
+                    text.parse::<i64>()
+                        .ok()
+                        .filter(|seq| *seq >= 0)
+                        .ok_or_else(|| CoreError::invalid("--since takes a change number (`seq`), 0 or more."))?,
+                ),
+                None => None,
+            };
+            let connector = match options.remove("connector") {
+                Some(Value::String(name)) => normalize_agent(&name)?,
+                _ => String::new(),
             };
             let follow = options.remove("follow").is_some();
             options.remove("since");
@@ -1477,11 +1534,11 @@ pub fn parse_command(args: &[String]) -> Result<Command, CoreError> {
             };
             if let Some(other) = options.keys().next() {
                 return Err(CoreError::invalid(format!(
-                    "Unexpected --{}. Usage: openboard changes [--since SEQ] [--follow] [--skip-device ID]",
+                    "Unexpected --{}. Usage: openboard changes [--since SEQ] [--follow] [--skip-device ID] [--connector NAME]",
                     other.replace('_', "-")
                 )));
             }
-            return Ok(Command::Changes { since, follow, skip_device });
+            return Ok(Command::Changes { since, follow, skip_device, connector });
         }
         "apply" => {
             exactly(0, "apply < CHANGES (JSON lines from `openboard changes` on another device)")?;
@@ -1492,6 +1549,11 @@ pub fn parse_command(args: &[String]) -> Result<Command, CoreError> {
                 )));
             }
             return Ok(Command::Apply);
+        }
+        "connector-state" => {
+            exactly(1, "connector-state <CONNECTOR> [--position SEQ] [--set KEY=VALUE]… [--unset KEY]… [--clear]")?;
+            options.insert("connector".into(), json!(positional[0]));
+            "connector_state"
         }
         "batch" => {
             exactly(0, "batch < CALLS (JSON lines: {\"tool\": \"update_task\", \"args\": {…}})")?;
@@ -1604,6 +1666,87 @@ mod tests {
         assert!(run_batch(&store, &[]).unwrap().is_empty());
         assert_eq!(parse_command(&argv("batch")).unwrap(), Command::Batch);
         assert!(parse_command(&argv("batch|--yes")).is_err());
+    }
+
+    #[test]
+    fn a_connector_keeps_its_place_and_values_and_saves_them_with_its_writes() {
+        let store = store();
+        let empty = run(&store, "connector_state", json!({ "connector": "github" })).unwrap();
+        assert_eq!(empty, json!({ "connector": "github", "position": 0, "values": {} }));
+        let args =
+            json!({ "connector": "GitHub", "position": "7", "set": ["cursor=abc", "count=3", "page={\"next\":2}"] });
+        let state = run(&store, "connector_state", args).unwrap();
+        assert_eq!(
+            state,
+            json!({ "connector": "github", "position": 7,
+            "values": { "cursor": "abc", "count": 3, "page": { "next": 2 } } })
+        );
+        let state =
+            run(&store, "connector_state", json!({ "connector": "github", "unset": ["count", "page"] })).unwrap();
+        assert_eq!(state["values"], json!({ "cursor": "abc" }));
+        for bad in [
+            json!({ "position": -1 }),
+            json!({ "position": "x" }),
+            json!({ "set": ["novalue"] }),
+            json!({ "set": ["=1"] }),
+        ] {
+            let mut args = bad.clone();
+            args["connector"] = json!("github");
+            assert!(run(&store, "connector_state", args).is_err(), "{bad}");
+        }
+        assert!(run(&store, "connector_state", json!({ "connector": "bad name" })).is_err());
+        assert!(
+            store
+                .set_connector_state(
+                    "github".into(),
+                    [("big".into(), format!("\"{}\"", "x".repeat(70_000)))].into(),
+                    vec![],
+                    false
+                )
+                .is_err()
+        );
+
+        // The position goes with the writes of the same batch, or stays with them.
+        let calls = [
+            json!({ "tool": "create_task", "args": { "project": "WEB", "title": "Imported" } }),
+            json!({ "tool": "connector_state", "args": { "connector": "github", "position": 99, "set": { "cursor": "def" } } }),
+            json!({ "tool": "connect_task", "args": { "id": "$1.id", "connector": "github", "outside_id": "" } }),
+        ];
+        assert!(run_batch(&store, &calls).is_err());
+        let state = run(&store, "connector_state", json!({ "connector": "github" })).unwrap();
+        assert_eq!((&state["position"], &state["values"]["cursor"]), (&json!(7), &json!("abc")));
+        run_batch(&store, &calls[..2]).unwrap();
+        let state = run(&store, "connector_state", json!({ "connector": "github" })).unwrap();
+        assert_eq!((&state["position"], &state["values"]["cursor"]), (&json!(99), &json!("def")));
+        assert!(!TOOLS.iter().any(|tool| tool.name == "connector_state"), "for the command only");
+
+        let Command::Tool(tool, args) =
+            parse_command(&argv("connector-state|github|--position|5|--set|a=1|--set|b=x,y|--unset|c|--clear"))
+                .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(tool, "connector_state");
+        assert_eq!(
+            args,
+            json!({ "connector": "github", "position": "5", "set": ["a=1", "b=x,y"], "unset": ["c"], "clear": true })
+        );
+        run(&store, "connector_state", json!({ "connector": "github", "clear": true })).unwrap();
+        assert_eq!(run(&store, "connector_state", json!({ "connector": "github" })).unwrap()["position"], 0);
+    }
+
+    #[test]
+    fn a_connector_reads_the_feed_without_its_own_writes() {
+        let store = store();
+        store.set_actor("github");
+        run(&store, "create_task", json!({ "project": "WEB", "title": "From GitHub" })).unwrap();
+        store.set_actor("cli");
+        run(&store, "create_task", json!({ "project": "WEB", "title": "Made here" })).unwrap();
+        let all = store.changes_for(0, 1000, "", "").unwrap();
+        let others = store.changes_for(0, 1000, "", "github").unwrap();
+        assert!(all.iter().any(|line| line["actor"] == "github"));
+        assert!(!others.is_empty() && others.iter().all(|line| line["actor"] != "github"), "{others:#?}");
+        assert!(others.len() < all.len());
     }
 
     #[test]
@@ -1984,18 +2127,28 @@ mod tests {
         assert!(parse_command(&argv("import")).is_err());
         assert_eq!(
             parse_command(&argv("changes")).unwrap(),
-            Command::Changes { since: 0, follow: false, skip_device: String::new() }
+            Command::Changes { since: None, follow: false, skip_device: String::new(), connector: String::new() }
         );
         assert_eq!(
+            parse_command(&argv("changes|--connector|GitHub")).unwrap(),
+            Command::Changes { since: None, follow: false, skip_device: String::new(), connector: "github".into() }
+        );
+        assert!(parse_command(&argv("changes|--connector|no way")).is_err());
+        assert_eq!(
             parse_command(&argv("changes|--skip-device|0123456789abcdef")).unwrap(),
-            Command::Changes { since: 0, follow: false, skip_device: "0123456789abcdef".into() }
+            Command::Changes {
+                since: None,
+                follow: false,
+                skip_device: "0123456789abcdef".into(),
+                connector: String::new()
+            }
         );
         assert!(parse_command(&argv("changes|--skip-device|me")).is_err());
         assert_eq!(parse_command(&argv("apply")).unwrap(), Command::Apply);
         assert!(parse_command(&argv("apply|file.jsonl")).is_err());
         assert_eq!(
             parse_command(&argv("changes|--since|42|--follow")).unwrap(),
-            Command::Changes { since: 42, follow: true, skip_device: String::new() }
+            Command::Changes { since: Some(42), follow: true, skip_device: String::new(), connector: String::new() }
         );
         assert!(parse_command(&argv("changes|--since|-1")).is_err());
         assert!(parse_command(&argv("changes|--since|x")).is_err());

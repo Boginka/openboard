@@ -259,6 +259,13 @@ fn dispatch(store: &ProjectStore, method: &str, args: &Value) -> Result<Result<V
             to_json(store.set_outside_state(a.get("task_id")?, a.get("connector")?, a.get("agreed")?))
         }
         "disconnect_task" => to_json(store.disconnect_task(a.get("task_id")?, a.get("connector")?)),
+        "connector_state" => to_json(store.connector_state(a.get("connector")?)),
+        "set_connector_state" => to_json(store.set_connector_state(
+            a.get("connector")?,
+            a.optional("set")?.unwrap_or_default(),
+            a.optional("unset")?.unwrap_or_default(),
+            a.optional("clear")?.unwrap_or_default(),
+        )),
 
         "search" => to_json(store.search(a.get("query")?, a.get("limit")?)),
         "search_tasks" => to_json(store.search_tasks(a.get("query")?, a.get("limit")?)),
@@ -456,6 +463,13 @@ mod tests {
         let gone = json!({ "task_id": a["id"], "connector": "github" });
         assert!(ok(call(&store, "disconnect_task", &gone)).is_null());
         assert!(ok(call(&store, "outside_link", &json!({ "connector": "github", "outside_id": "o/r#24" }))).is_null());
+
+        let saved = json!({ "connector": "github", "set": { "position": "12", "cursor": "\"abc\"" } });
+        assert_eq!(ok(call(&store, "set_connector_state", &saved))["position"], "12");
+        let state = ok(call(&store, "connector_state", &json!({ "connector": "GitHub" })));
+        assert_eq!(state, json!({ "position": "12", "cursor": "\"abc\"" }));
+        let cleared = json!({ "connector": "github", "clear": true });
+        assert_eq!(ok(call(&store, "set_connector_state", &cleared)), json!({}));
     }
 
     #[test]

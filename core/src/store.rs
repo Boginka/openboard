@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -999,6 +999,53 @@ impl ProjectStore {
         })
     }
 
+    /// What `connector` keeps on this device: its feed `position` and its own values, each as JSON
+    /// text. Empty for a connector that saved nothing.
+    pub fn connector_state(&self, connector: String) -> Result<HashMap<String, String>, CoreError> {
+        db::connector_state(&self.connection(), &normalize_agent(&connector)?)
+    }
+
+    /// Changes what `connector` keeps: `clear` first drops everything, then `unset` keys go and `set`
+    /// ones are saved. Values are JSON text (a number, a string in quotes, an object), at most
+    /// 64 KB each; `position` is a feed `seq`, 0 or more.
+    pub fn set_connector_state(
+        &self,
+        connector: String,
+        set: HashMap<String, String>,
+        unset: Vec<String>,
+        clear: bool,
+    ) -> Result<HashMap<String, String>, CoreError> {
+        const MAX_VALUE: usize = 64 * 1024;
+        let connector = normalize_agent(&connector)?;
+        for (key, value) in &set {
+            if key.trim().is_empty() || key.len() > 100 {
+                return Err(CoreError::invalid("A state key is 1 to 100 characters."));
+            }
+            if value.len() > MAX_VALUE {
+                return Err(CoreError::invalid(format!("The value of '{key}' is over 64 KB; keep state small.")));
+            }
+            let parsed: serde_json::Value = serde_json::from_str(value)
+                .map_err(|_| CoreError::invalid(format!("The value of '{key}' isn't JSON.")))?;
+            if key == "position" && !parsed.as_i64().is_some_and(|seq| seq >= 0) {
+                return Err(CoreError::invalid("'position' is a change number (`seq`), 0 or more."));
+            }
+        }
+        let mut connection = self.connection();
+        let transaction = db::write(&mut connection)?;
+        if clear {
+            db::clear_connector_state(&transaction, &connector)?;
+        }
+        for key in &unset {
+            db::set_connector_value(&transaction, &connector, key, None)?;
+        }
+        for (key, value) in &set {
+            db::set_connector_value(&transaction, &connector, key.trim(), Some(value))?;
+        }
+        let state = db::connector_state(&transaction, &connector)?;
+        transaction.commit()?;
+        Ok(state)
+    }
+
     /// Brings back a disconnected outside link as it was, with its id, if its task and outside item
     /// are still free for it.
     pub(crate) fn reconnect(&self, link: OutsideLink) -> Result<(), CoreError> {
@@ -1080,17 +1127,19 @@ impl ProjectStore {
     /// Change feed rows after `since`, oldest first, at most `limit`, as change lines.
     #[cfg(test)]
     pub(crate) fn changes_since(&self, since: i64, limit: u32) -> Result<Vec<serde_json::Value>, CoreError> {
-        crate::feed::since(&self.connection(), since, limit, "")
+        crate::feed::since(&self.connection(), since, limit, "", "")
     }
 
-    /// The same, without what `device` made, for sending to that device.
+    /// The same, without what `device` made (for sending to that device) and what `actor` made (a
+    /// connector's own writes, so it doesn't get them back).
     pub(crate) fn changes_for(
         &self,
         since: i64,
         limit: u32,
         device: &str,
+        actor: &str,
     ) -> Result<Vec<serde_json::Value>, CoreError> {
-        crate::feed::since(&self.connection(), since, limit, device)
+        crate::feed::since(&self.connection(), since, limit, device, actor)
     }
 
     /// Applies change lines from another device or a connector (see `apply`).
@@ -2817,23 +2866,30 @@ mod tests {
     #[test]
     fn a_store_from_a_build_before_item_links_took_its_place_still_gets_them() {
         let dir = std::env::temp_dir().join(format!("openboard-migrate-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("store.sqlite").to_string_lossy().into_owned();
-        let store = ProjectStore::open(path.clone()).unwrap();
-        let project = store.create_project("Web".into()).unwrap();
-        let device = db::device_id(&store.connection()).unwrap();
-        // That build ran the three sync migrations where `add_item_links` now is, and had no links.
-        let latest: i64 = store.connection().query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
-        // Later migrations (`ensure_item_links`, outside links) hadn't come yet either.
-        store.connection().execute_batch("DROP TABLE item_link; DROP TABLE outside_link").unwrap();
-        store.connection().pragma_update(None, "user_version", latest - 3).unwrap();
-        drop(store);
+        // That build ran the sync migrations where `add_item_links` now is, had no links, and
+        // stopped where `ensure_item_links` is now.
+        let same = |a: db::Migration, b: db::Migration| a as usize == b as usize;
+        let stop = db::MIGRATIONS.iter().position(|m| same(*m, db::ensure_item_links)).unwrap();
+        let old = rusqlite::Connection::open(&path).unwrap();
+        for migrate in db::MIGRATIONS[..stop].iter().filter(|m| !same(**m, db::add_item_links)) {
+            migrate(&old).unwrap();
+        }
+        old.pragma_update(None, "user_version", stop as i64).unwrap();
+        let device = db::device_id(&old).unwrap();
+        drop(old);
 
         let store = ProjectStore::open(path).unwrap();
         let version: i64 = store.connection().query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
-        assert_eq!(version, latest);
+        assert_eq!(version, db::MIGRATIONS.len() as i64);
         assert!(store.item_links(None).unwrap().is_empty());
         assert_eq!(db::device_id(&store.connection()).unwrap(), device);
-        assert_eq!(store.projects(false).unwrap()[0].id, project.id);
+        let project = store.create_project("Web".into()).unwrap();
+        let todo = lane(&store, &project, TaskStatus::Todo);
+        let a = store.create_task(todo.id.clone(), "A".into(), false).unwrap();
+        let b = store.create_task(todo.id, "B".into(), false).unwrap();
+        store.create_item_link(a.id, LinkKind::Relates, Some(b.id), None).unwrap();
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }

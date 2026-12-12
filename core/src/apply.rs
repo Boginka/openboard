@@ -800,7 +800,7 @@ mod tests {
 
     /// Sends what `from` has that `to` didn't make, the way a sync connector would.
     fn sync(from: &ProjectStore, to: &ProjectStore) -> Summary {
-        let lines = from.changes_for(0, 100_000, &to.device().unwrap()).unwrap();
+        let lines = from.changes_for(0, 100_000, &to.device().unwrap(), "").unwrap();
         to.apply_changes(&lines).unwrap()
     }
 

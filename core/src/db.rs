@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -10,9 +11,9 @@ use crate::model::{
     PinKind, Project, TaskChange, TaskItem, TaskLabel, TaskStatus, suggested_key,
 };
 
-type Migration = fn(&Connection) -> Result<(), CoreError>;
+pub(crate) type Migration = fn(&Connection) -> Result<(), CoreError>;
 
-const MIGRATIONS: &[Migration] = &[
+pub(crate) const MIGRATIONS: &[Migration] = &[
     create_projects_and_tasks,
     add_lanes,
     add_keys_numbers_and_labels,
@@ -32,6 +33,7 @@ const MIGRATIONS: &[Migration] = &[
     add_sync_history,
     ensure_item_links,
     add_outside_links,
+    add_connector_state,
 ];
 
 pub(crate) const DEFAULT_LANES: [(&str, TaskStatus); 4] = [
@@ -308,7 +310,7 @@ fn add_task_agent_claim(conn: &Connection) -> Result<(), CoreError> {
 }
 
 /// Work item links: `blocks` and `relates` point at another task, `evidence` points at a URL or path.
-fn add_item_links(conn: &Connection) -> Result<(), CoreError> {
+pub(crate) fn add_item_links(conn: &Connection) -> Result<(), CoreError> {
     conn.execute_batch(
         r"
         CREATE TABLE IF NOT EXISTS item_link (
@@ -369,6 +371,54 @@ fn add_outside_links(conn: &Connection) -> Result<(), CoreError> {
         );
         ",
     )?;
+    Ok(())
+}
+
+/// What each connector keeps on this device between runs: its place in the change feed
+/// (`position`) and small values of its own (a cursor, a last sync time). Not synced, not exported.
+fn add_connector_state(conn: &Connection) -> Result<(), CoreError> {
+    conn.execute_batch(
+        r"
+        CREATE TABLE connector_state (
+            connector   TEXT NOT NULL,
+            key         TEXT NOT NULL,
+            value       TEXT NOT NULL,
+            updated_at  INTEGER NOT NULL,
+            PRIMARY KEY (connector, key)
+        ) WITHOUT ROWID;
+        ",
+    )?;
+    Ok(())
+}
+
+pub(crate) fn connector_state(conn: &Connection, connector: &str) -> Result<HashMap<String, String>, CoreError> {
+    let mut statement = conn.prepare_cached("SELECT key, value FROM connector_state WHERE connector = ?1")?;
+    let rows = statement.query_map([connector], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+pub(crate) fn set_connector_value(
+    conn: &Connection,
+    connector: &str,
+    key: &str,
+    value: Option<&str>,
+) -> Result<(), CoreError> {
+    match value {
+        Some(value) => conn
+            .prepare_cached(
+                "INSERT INTO connector_state (connector, key, value, updated_at) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (connector, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            )?
+            .execute(params![connector, key, value, now_millis()])?,
+        None => conn
+            .prepare_cached("DELETE FROM connector_state WHERE connector = ?1 AND key = ?2")?
+            .execute(params![connector, key])?,
+    };
+    Ok(())
+}
+
+pub(crate) fn clear_connector_state(conn: &Connection, connector: &str) -> Result<(), CoreError> {
+    conn.prepare_cached("DELETE FROM connector_state WHERE connector = ?1")?.execute([connector])?;
     Ok(())
 }
 
@@ -605,7 +655,7 @@ fn add_column(conn: &Connection, table: &str, column: &str, declaration: &str) -
 }
 
 /// `add_item_links` once more, for stores that builds of the sync work moved past its place.
-fn ensure_item_links(conn: &Connection) -> Result<(), CoreError> {
+pub(crate) fn ensure_item_links(conn: &Connection) -> Result<(), CoreError> {
     add_item_links(conn)
 }
 

@@ -250,12 +250,18 @@ pub(crate) fn record_labels(
 
 /// Feed rows after `since`, oldest first, as change lines (see `CONNECTORS.md` section 17).
 /// Rows made on `skip_device` are left out, so a device's own changes aren't sent back to it.
-pub(crate) fn since(conn: &Connection, since: i64, limit: u32, skip_device: &str) -> Result<Vec<Value>, CoreError> {
+pub(crate) fn since(
+    conn: &Connection,
+    since: i64,
+    limit: u32,
+    skip_device: &str,
+    skip_actor: &str,
+) -> Result<Vec<Value>, CoreError> {
     let mut statement = conn.prepare_cached(
         "SELECT seq, origin, clock, at, device, actor, entity, entity_id, project_id, op, field, old, new
-         FROM change_feed WHERE seq > ?1 AND device != ?3 ORDER BY seq LIMIT ?2",
+         FROM change_feed WHERE seq > ?1 AND device != ?3 AND (?4 = '' OR lower(actor) != ?4) ORDER BY seq LIMIT ?2",
     )?;
-    let rows = statement.query_map(params![since, limit, skip_device], |row| {
+    let rows = statement.query_map(params![since, limit, skip_device, skip_actor], |row| {
         let seq: i64 = row.get(0)?;
         let origin: String = row.get(1)?;
         let device: String = row.get(4)?;
