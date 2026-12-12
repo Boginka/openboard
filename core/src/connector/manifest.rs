@@ -406,6 +406,15 @@ mod tests {
     }
 
     #[test]
+    fn the_sample_connector_is_valid() {
+        let manifest = Manifest::parse(include_str!("../../../samples/connector/inbox/connector.json")).unwrap();
+        assert_eq!((manifest.id.as_str(), manifest.mode), ("inbox", Mode::Schedule));
+        assert!(
+            manifest.program(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../samples/connector/inbox"))).is_ok()
+        );
+    }
+
+    #[test]
     fn a_manifest_is_read_and_checked() {
         let manifest = with(|_| {}).unwrap();
         assert_eq!((manifest.mode, manifest.every_seconds()), (Mode::Schedule, Some(300)));
