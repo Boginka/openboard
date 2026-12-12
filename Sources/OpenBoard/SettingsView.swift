@@ -376,6 +376,7 @@ struct CardPropertyToggles: View {
 
 private struct BoardSettings: View {
     @AppStorage(SettingKey.doneWindow) private var doneWindow: DoneWindow = .month
+    @AppStorage(SettingKey.swimlanes) private var swimlanes: SwimlaneGroup = .none
     @AppStorage(SettingKey.showBacklogColumn) private var showsBacklog = true
     @AppStorage(SettingKey.cardStyle) private var cardStyle: SurfaceStyle = .glass
 
@@ -400,6 +401,10 @@ private struct BoardSettings: View {
             Section {
                 Toggle(SettingEntry.showBacklogColumn.title, isOn: $showsBacklog)
                     .settingAnchor(.showBacklogColumn)
+                Picker(SettingEntry.swimlanes.title, selection: $swimlanes) {
+                    ForEach(SwimlaneGroup.allCases) { Text($0.title).tag($0) }
+                }
+                .settingAnchor(.swimlanes)
             }
             Section {
                 Picker(SettingEntry.doneWindow.title, selection: $doneWindow) {

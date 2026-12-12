@@ -25,15 +25,21 @@ enum ProjectTab: String, CaseIterable, Identifiable {
 struct DraggedTask: Equatable {
     let taskID: String
     let height: CGFloat
+    var sourceSwimlaneKey: String? = nil
     var target: DropTarget?
     /// Released: the lifted card is gliding home and the real card waits, unseen, in its final spot.
     var isLanding = false
 }
 
-/// The lane under a dragged card, and where the card would land among that lane's other cards.
+/// The lane (and optional swimlane row) under a dragged card, and where the card would land.
 struct DropTarget: Equatable {
     let laneID: String
     let slot: Int
+    var swimlaneKey: String? = nil
+
+    var targetKey: String {
+        swimlaneKey.map { "\(laneID)::\($0)" } ?? laneID
+    }
 }
 
 /// What the work item sheet edits: a new work item before it exists, or an existing one opened from
@@ -482,6 +488,13 @@ final class AppModel {
         moved.laneId = saved.laneId
         moved.status = saved.status
         moved.completedAt = saved.completedAt
+        if let change = result.swimlaneChange {
+            switch change {
+            case .module: moved.moduleId = saved.moduleId
+            case .priority: moved.priority = saved.priority
+            case .label: moved.labelIds = saved.labelIds
+            }
+        }
         let ranks = Dictionary(uniqueKeysWithValues: destination.map { ($0.id, $0.sortOrder) })
         tasks[taskIndex] = moved
         for i in tasks.indices {

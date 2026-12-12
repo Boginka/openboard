@@ -74,6 +74,15 @@ struct PaletteCommand: Identifiable {
                     model.projectTab = .workItems
                 })
             }
+            for group in SwimlaneGroup.allCases {
+                commands.append(PaletteCommand(id: "swimlanes-\(group)", title: "Swimlanes: \(group.title)",
+                                               symbol: "rectangle.grid.1x2", keywords: "board group rows") { model in
+                    model.defaults.set(group.rawValue, forKey: SettingKey.swimlanes)
+                    model.defaults.set(WorkLayout.kanban.rawValue, forKey: SettingKey.workLayout)
+                    model.destination = .project(project.id)
+                    model.projectTab = .workItems
+                })
+            }
         }
 
         for project in model.projects {

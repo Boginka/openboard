@@ -151,6 +151,9 @@ extension SettingEntry {
     static let doneWindow = SettingEntry(
         id: SettingKey.doneWindow, pane: .board, title: "Done lanes show",
         keywords: "finished completed hide old " + options(DoneWindow.self, \.title))
+    static let swimlanes = SettingEntry(
+        id: SettingKey.swimlanes, pane: .board, title: "Swimlanes",
+        keywords: "group row kanban " + options(SwimlaneGroup.self, \.title))
 
     // Data
     static let dataFile = SettingEntry(
@@ -181,7 +184,7 @@ extension SettingEntry {
         launchPage, newTaskPosition, commitDestination, confirmDeletes,
         appearance, accent, interfaceStyle, density, pageFrame, pageFrameWidth, pageCornerRadius, pageFrameInFullScreen,
         sidebarAutoHides, themeTint, swipeBetweenProjects, sidebarShowsPlanning,
-        cardStyle, showTaskID, showPriority, showLabels, showDueDate, showModule, showBacklogColumn, doneWindow,
+        cardStyle, showTaskID, showPriority, showLabels, showDueDate, showModule, showBacklogColumn, swimlanes, doneWindow,
         dataFile, automaticBackups, lastBackup, transfer,
         appIconLook, appIcon,
     ]
