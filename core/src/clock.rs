@@ -13,7 +13,6 @@ use crate::error::CoreError;
 
 /// How far ahead of this device's time an incoming clock may be. Further than that, the other
 /// device's clock is broken, and taking it would put every later edit here in its future.
-#[cfg_attr(not(test), allow(dead_code))] // until `apply` (step 1c)
 pub(crate) const MAX_AHEAD_MS: i64 = 24 * 60 * 60 * 1000;
 
 const MAX_COUNTER: u32 = 0xffff;
@@ -51,7 +50,6 @@ impl Clock {
 
     /// The clock this device moves to on taking `incoming` from another device at `now`: past both
     /// `last` and `incoming`. An incoming clock more than [`MAX_AHEAD_MS`] ahead of `now` is refused.
-    #[cfg_attr(not(test), allow(dead_code))] // until `apply` (step 1c)
     pub fn receive(last: Option<&Clock>, incoming: &Clock, now: i64, device: &str) -> Result<Self, CoreError> {
         if incoming.wall - now > MAX_AHEAD_MS {
             return Err(CoreError::invalid(format!(

@@ -51,7 +51,11 @@ pub fn run(mut args: Vec<String>) -> i32 {
                 Err(error) => fail(&error.to_string()),
             }
         }
-        Command::Changes { since, follow } => print_changes(&store, since, follow),
+        Command::Changes { since, follow, skip_device } => print_changes(&store, since, follow, &skip_device),
+        Command::Apply => {
+            store.set_actor(cli_actor());
+            apply_stdin(&store)
+        }
         Command::Help | Command::Refused(_) => 0,
     }
 }
@@ -59,12 +63,33 @@ pub fn run(mut args: Vec<String>) -> i32 {
 /// `openboard changes`: the change feed as JSON lines, in batches. With `follow` it waits for other
 /// connections' writes (the same `PRAGMA data_version` check the app makes once a second) and goes
 /// on until its output is closed.
-fn print_changes(store: &std::sync::Arc<ProjectStore>, mut since: i64, follow: bool) -> i32 {
+/// `openboard apply`: change lines on stdin, applied in one transaction; prints what became of them
+/// and this store's device id. A line that isn't JSON is refused like any bad change.
+fn apply_stdin(store: &std::sync::Arc<ProjectStore>) -> i32 {
+    let mut lines = Vec::new();
+    for line in std::io::stdin().lock().lines() {
+        let Ok(line) = line else { return fail("Couldn't read the changes from stdin.") };
+        if line.trim().is_empty() {
+            continue;
+        }
+        lines.push(serde_json::from_str::<Value>(&line).unwrap_or(Value::String(line)));
+    }
+    let summary = match store.apply_changes(&lines) {
+        Ok(summary) => summary,
+        Err(error) => return fail(&error.to_string()),
+    };
+    let mut answer = serde_json::to_value(&summary).unwrap_or_default();
+    answer["device"] = serde_json::json!(store.device().unwrap_or_default());
+    println!("{}", serde_json::to_string_pretty(&answer).unwrap_or_default());
+    0
+}
+
+fn print_changes(store: &std::sync::Arc<ProjectStore>, mut since: i64, follow: bool, skip_device: &str) -> i32 {
     const BATCH: u32 = 500;
     let mut stdout = std::io::stdout();
     let mut version = store.data_version().unwrap_or_default();
     loop {
-        let lines = match store.changes_since(since, BATCH) {
+        let lines = match store.changes_for(since, BATCH, skip_device) {
             Ok(lines) => lines,
             Err(error) => return fail(&error.to_string()),
         };

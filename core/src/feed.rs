@@ -55,7 +55,7 @@ pub(crate) fn set_actor(conn: &Connection, actor: &str) -> Result<(), CoreError>
 
 /// The connection's actor, or `None` while the store is still being set up: migrations write
 /// through the same helpers before the feed and the device exist, and that isn't a change to sync.
-fn actor(conn: &Connection) -> Option<String> {
+pub(crate) fn actor(conn: &Connection) -> Option<String> {
     conn.prepare_cached("SELECT actor FROM temp.session").ok()?.query_row([], |row| row.get(0)).ok()
 }
 
@@ -94,7 +94,72 @@ fn insert(
         old.to_string(),
         new.to_string()
     ])?;
+    bump_clock(conn, target.entity, target.id, &clock_key(op, field), &clock)
+}
+
+/// The field whose clock a row moves: the field itself, `archived` for archive and restore, and the
+/// whole row (`""`) for create and delete.
+pub(crate) fn clock_key(op: &str, field: &str) -> String {
+    match op {
+        "set" | "order" => field.to_string(),
+        "archive" | "restore" => "archived".into(),
+        _ => String::new(),
+    }
+}
+
+fn bump_clock(conn: &Connection, entity: &str, id: &str, key: &str, clock: &str) -> Result<(), CoreError> {
+    conn.prepare_cached(
+        "INSERT INTO field_clock (entity, entity_id, field, clock) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (entity, entity_id, field) DO UPDATE SET clock = MAX(clock, excluded.clock)",
+    )?
+    .execute(params![entity, id, key, clock])?;
     Ok(())
+}
+
+/// The newest clock that set `key` on the row, counting its create; `""` when none did.
+pub(crate) fn current_clock(conn: &Connection, entity: &str, id: &str, key: &str) -> Result<String, CoreError> {
+    let sql = if key.is_empty() {
+        "SELECT COALESCE(MAX(clock), '') FROM field_clock WHERE entity = ?1 AND entity_id = ?2 AND ?3 = ?3"
+    } else {
+        "SELECT COALESCE(MAX(clock), '') FROM field_clock WHERE entity = ?1 AND entity_id = ?2 AND field IN (?3, '')"
+    };
+    Ok(conn.prepare_cached(sql)?.query_row(params![entity, id, key], |row| row.get(0))?)
+}
+
+/// A change line from another device, kept as it came (its id as `origin`, its device, clock, and
+/// actor), so it goes on to the next device unchanged. Moves the field's clock if it's newer.
+pub(crate) fn insert_line(conn: &Connection, line: &crate::apply::Line) -> Result<(), CoreError> {
+    conn.prepare_cached(
+        "INSERT INTO change_feed (origin, clock, at, device, actor, entity, entity_id, project_id, op, field, old, new)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+    )?
+    .execute(params![
+        line.id,
+        line.clock,
+        line.at,
+        line.device,
+        line.actor,
+        line.entity,
+        line.entity_id,
+        line.project_id,
+        line.op,
+        line.field,
+        line.old.to_string(),
+        line.new.to_string()
+    ])?;
+    bump_clock(conn, &line.entity, &line.entity_id, &clock_key(&line.op, &line.field), &line.clock)
+}
+
+/// Whether a change with this id is in the feed already, made here or brought in before.
+pub(crate) fn has_line(conn: &Connection, id: &str, device: &str) -> Result<bool, CoreError> {
+    let local_seq = id.strip_prefix(&format!("{device}:")).and_then(|seq| seq.parse::<i64>().ok());
+    let found: i64 = conn
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM change_feed WHERE origin = ?1)
+             OR EXISTS (SELECT 1 FROM change_feed WHERE seq = ?2 AND origin = '' AND device = ?3)",
+        )?
+        .query_row(params![id, local_seq, device], |row| row.get(0))?;
+    Ok(found != 0)
 }
 
 fn fields<T: Serialize>(row: &T) -> Result<Map<String, Value>, CoreError> {
@@ -184,12 +249,13 @@ pub(crate) fn record_labels(
 }
 
 /// Feed rows after `since`, oldest first, as change lines (see `CONNECTORS.md` section 17).
-pub(crate) fn since(conn: &Connection, since: i64, limit: u32) -> Result<Vec<Value>, CoreError> {
+/// Rows made on `skip_device` are left out, so a device's own changes aren't sent back to it.
+pub(crate) fn since(conn: &Connection, since: i64, limit: u32, skip_device: &str) -> Result<Vec<Value>, CoreError> {
     let mut statement = conn.prepare_cached(
         "SELECT seq, origin, clock, at, device, actor, entity, entity_id, project_id, op, field, old, new
-         FROM change_feed WHERE seq > ?1 ORDER BY seq LIMIT ?2",
+         FROM change_feed WHERE seq > ?1 AND device != ?3 ORDER BY seq LIMIT ?2",
     )?;
-    let rows = statement.query_map(params![since, limit], |row| {
+    let rows = statement.query_map(params![since, limit, skip_device], |row| {
         let seq: i64 = row.get(0)?;
         let origin: String = row.get(1)?;
         let device: String = row.get(4)?;

@@ -602,13 +602,20 @@ fn get_task(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
         store
             .task_history(task.id.clone())?
             .into_iter()
-            .map(|change| json!({
-                "at": change.at,
-                "field": change.field,
-                "from": change.old_value,
-                "to": change.new_value,
-                "actor": change.actor,
-            }))
+            .map(|change| {
+                let mut entry = json!({
+                    "at": change.at,
+                    "field": change.field,
+                    "from": change.old_value,
+                    "to": change.new_value,
+                    "actor": change.actor,
+                });
+                // Only changes from another device have one: `older` ones weren't applied.
+                if !change.outcome.is_empty() {
+                    entry["outcome"] = json!(change.outcome);
+                }
+                entry
+            })
             .collect::<Vec<_>>()
     );
     Ok(value)
@@ -1053,11 +1060,15 @@ pub enum Command {
     Help,
     Mcp,
     Tool(&'static str, Value),
-    /// The change feed as JSON lines, from after `since`; `follow` keeps printing new ones.
+    /// The change feed as JSON lines, from after `since`, without what `skip_device` made; `follow`
+    /// keeps printing new ones.
     Changes {
         since: i64,
         follow: bool,
+        skip_device: String,
     },
+    /// Change lines from another device or a connector, read from stdin.
+    Apply,
     /// Delete needs `--yes`; without it the command explains instead.
     Refused(String),
 }
@@ -1243,7 +1254,7 @@ pub fn parse_command(args: &[String]) -> Result<Command, CoreError> {
             "delete_task"
         }
         "changes" => {
-            exactly(0, "changes [--since SEQ] [--follow]")?;
+            exactly(0, "changes [--since SEQ] [--follow] [--skip-device ID]")?;
             let since = match options.get("since").and_then(Value::as_str) {
                 Some(text) => text
                     .parse::<i64>()
@@ -1254,13 +1265,28 @@ pub fn parse_command(args: &[String]) -> Result<Command, CoreError> {
             };
             let follow = options.remove("follow").is_some();
             options.remove("since");
+            let skip_device = match options.remove("skip_device") {
+                Some(Value::String(device)) if crate::clock::is_device_id(&device) => device,
+                Some(_) => return Err(CoreError::invalid("--skip-device takes a device id (16 hex characters).")),
+                None => String::new(),
+            };
             if let Some(other) = options.keys().next() {
                 return Err(CoreError::invalid(format!(
-                    "Unexpected --{}. Usage: openboard changes [--since SEQ] [--follow]",
+                    "Unexpected --{}. Usage: openboard changes [--since SEQ] [--follow] [--skip-device ID]",
                     other.replace('_', "-")
                 )));
             }
-            return Ok(Command::Changes { since, follow });
+            return Ok(Command::Changes { since, follow, skip_device });
+        }
+        "apply" => {
+            exactly(0, "apply < CHANGES (JSON lines from `openboard changes` on another device)")?;
+            if let Some(other) = options.keys().next() {
+                return Err(CoreError::invalid(format!(
+                    "Unexpected --{}. Usage: openboard apply < CHANGES",
+                    other.replace('_', "-")
+                )));
+            }
+            return Ok(Command::Apply);
         }
         "export" => {
             if let Some(extra) = positional.get(1) {
@@ -1691,10 +1717,20 @@ mod tests {
             Command::Tool("import_data", json!({ "file": "backup.json", "replace": true }))
         );
         assert!(parse_command(&argv("import")).is_err());
-        assert_eq!(parse_command(&argv("changes")).unwrap(), Command::Changes { since: 0, follow: false });
+        assert_eq!(
+            parse_command(&argv("changes")).unwrap(),
+            Command::Changes { since: 0, follow: false, skip_device: String::new() }
+        );
+        assert_eq!(
+            parse_command(&argv("changes|--skip-device|0123456789abcdef")).unwrap(),
+            Command::Changes { since: 0, follow: false, skip_device: "0123456789abcdef".into() }
+        );
+        assert!(parse_command(&argv("changes|--skip-device|me")).is_err());
+        assert_eq!(parse_command(&argv("apply")).unwrap(), Command::Apply);
+        assert!(parse_command(&argv("apply|file.jsonl")).is_err());
         assert_eq!(
             parse_command(&argv("changes|--since|42|--follow")).unwrap(),
-            Command::Changes { since: 42, follow: true }
+            Command::Changes { since: 42, follow: true, skip_device: String::new() }
         );
         assert!(parse_command(&argv("changes|--since|-1")).is_err());
         assert!(parse_command(&argv("changes|--since|x")).is_err());

@@ -29,6 +29,7 @@ const MIGRATIONS: &[Migration] = &[
     add_item_links,
     add_device_and_clock,
     feed::create_table,
+    add_sync_history,
 ];
 
 pub(crate) const DEFAULT_LANES: [(&str, TaskStatus); 4] = [
@@ -472,6 +473,58 @@ fn add_device_and_clock(conn: &Connection) -> Result<(), CoreError> {
     Ok(())
 }
 
+/// What device sync and connectors need to keep every incoming change: the newest clock of each
+/// field, and History entries that say where a change came from and what became of it.
+fn add_sync_history(conn: &Connection) -> Result<(), CoreError> {
+    conn.execute_batch(
+        r"
+        CREATE TABLE field_clock (
+            entity     TEXT NOT NULL,
+            entity_id  TEXT NOT NULL,
+            field      TEXT NOT NULL,
+            clock      TEXT NOT NULL,
+            PRIMARY KEY (entity, entity_id, field)
+        ) WITHOUT ROWID;
+        CREATE INDEX change_feed_by_origin ON change_feed (origin) WHERE origin != '';
+        ALTER TABLE task_change ADD COLUMN origin TEXT NOT NULL DEFAULT '';
+        ALTER TABLE task_change ADD COLUMN outcome TEXT NOT NULL DEFAULT '';
+        ALTER TABLE task_change ADD COLUMN old_raw TEXT NOT NULL DEFAULT '';
+        ALTER TABLE task_change ADD COLUMN new_raw TEXT NOT NULL DEFAULT '';
+        ALTER TABLE task_change ADD COLUMN reason TEXT NOT NULL DEFAULT '';
+        CREATE TABLE entity_change (
+            seq         INTEGER PRIMARY KEY AUTOINCREMENT,
+            entity      TEXT NOT NULL,
+            entity_id   TEXT NOT NULL,
+            project_id  TEXT NOT NULL DEFAULT '',
+            at          INTEGER NOT NULL,
+            field       TEXT NOT NULL,
+            old_value   TEXT NOT NULL DEFAULT '',
+            new_value   TEXT NOT NULL DEFAULT '',
+            actor       TEXT NOT NULL DEFAULT '',
+            device      TEXT NOT NULL DEFAULT '',
+            clock       TEXT NOT NULL DEFAULT '',
+            origin      TEXT NOT NULL DEFAULT '',
+            outcome     TEXT NOT NULL DEFAULT '',
+            old_raw     TEXT NOT NULL DEFAULT '',
+            new_raw     TEXT NOT NULL DEFAULT '',
+            reason      TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX entity_change_by_entity ON entity_change (entity, entity_id, at);
+        ",
+    )?;
+    Ok(())
+}
+
+/// Moves this store's clock past `seen`, a clock from another device, and returns its new value.
+/// Refuses a clock more than a day ahead (see `Clock::receive`).
+pub(crate) fn see_clock(conn: &Connection, seen: &Clock) -> Result<(), CoreError> {
+    let (device, last): (String, String) =
+        conn.prepare_cached("SELECT id, clock FROM device")?.query_row([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    let clock = Clock::receive(Clock::parse(&last).as_ref(), seen, now_millis(), &device)?.to_string();
+    conn.prepare_cached("UPDATE device SET clock = ?1")?.execute([&clock])?;
+    Ok(())
+}
+
 /// This store's device id.
 pub(crate) fn device_id(conn: &Connection) -> Result<String, CoreError> {
     Ok(conn.prepare_cached("SELECT id FROM device")?.query_row([], |row| row.get(0))?)
@@ -492,8 +545,8 @@ pub(crate) fn next_clock(conn: &Connection) -> Result<String, CoreError> {
 pub(crate) fn record_change(conn: &Connection, change: &TaskChange, stamped: bool) -> Result<(), CoreError> {
     let (device, clock) = if stamped { (device_id(conn)?, next_clock(conn)?) } else { Default::default() };
     conn.prepare_cached(
-        "INSERT INTO task_change (task_id, at, field, old_value, new_value, actor, device, clock)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        "INSERT INTO task_change (task_id, at, field, old_value, new_value, actor, device, clock, outcome)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
     )?
     .execute(params![
         change.task_id,
@@ -503,7 +556,8 @@ pub(crate) fn record_change(conn: &Connection, change: &TaskChange, stamped: boo
         change.new_value,
         change.actor,
         device,
-        clock
+        clock,
+        change.outcome
     ])?;
     Ok(())
 }
@@ -514,12 +568,15 @@ pub(crate) struct LatestChange {
     pub field: String,
     pub old_value: String,
     pub actor: String,
+    /// Empty for an edit made here; `applied`, `older`, … for one that came from another device.
+    pub outcome: String,
 }
 
-/// The task's most recent change: its row number, time, field, old value, and actor.
+/// The task's most recently kept change: its row number, time, field, old value, actor, and outcome.
 pub(crate) fn latest_change(conn: &Connection, task_id: &str) -> Result<Option<LatestChange>, CoreError> {
     let mut statement = conn.prepare_cached(
-        "SELECT seq, at, field, old_value, actor FROM task_change WHERE task_id = ?1 ORDER BY at DESC, seq DESC LIMIT 1",
+        "SELECT seq, at, field, old_value, actor, outcome FROM task_change WHERE task_id = ?1
+         ORDER BY seq DESC LIMIT 1",
     )?;
     let mut rows = statement.query([task_id])?;
     Ok(match rows.next()? {
@@ -529,6 +586,7 @@ pub(crate) fn latest_change(conn: &Connection, task_id: &str) -> Result<Option<L
             field: row.get(2)?,
             old_value: row.get(3)?,
             actor: row.get(4)?,
+            outcome: row.get(5)?,
         }),
         None => None,
     })
@@ -551,7 +609,7 @@ pub(crate) fn delete_change(conn: &Connection, seq: i64) -> Result<(), CoreError
 pub(crate) fn task_changes(conn: &Connection, task_id: Option<&str>) -> Result<Vec<TaskChange>, CoreError> {
     let order = if task_id.is_some() { "DESC" } else { "ASC" };
     let sql = format!(
-        "SELECT task_id, at, field, old_value, new_value, actor FROM task_change
+        "SELECT task_id, at, field, old_value, new_value, actor, outcome FROM task_change
          WHERE ?1 IS NULL OR task_id = ?1 ORDER BY at {order}, seq {order}"
     );
     let changes = conn
@@ -564,6 +622,7 @@ pub(crate) fn task_changes(conn: &Connection, task_id: Option<&str>) -> Result<V
                 old_value: row.get(3)?,
                 new_value: row.get(4)?,
                 actor: row.get(5)?,
+                outcome: row.get(6)?,
             })
         })?
         .collect::<Result<_, _>>()?;
@@ -619,7 +678,7 @@ pub(crate) fn pin_for_item(conn: &Connection, kind: PinKind, item_id: &str) -> R
     Ok(conn.query_row(&sql, [item_id], pin_from_row).optional()?)
 }
 
-fn write_pin(conn: &Connection, pin: &Pin) -> Result<(), CoreError> {
+pub(crate) fn write_pin(conn: &Connection, pin: &Pin) -> Result<(), CoreError> {
     let id = |kind: PinKind| (pin.kind == kind).then_some(pin.item_id.as_str());
     conn.prepare_cached(
         "INSERT INTO pin (id, project_id, task_id, cycle_id, module_id, sort_order) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -645,7 +704,7 @@ pub(crate) fn delete_pin_for_item(conn: &Connection, kind: PinKind, item_id: &st
     }
 }
 
-fn write_pin_order(conn: &Connection, ordered_ids: &[String]) -> Result<(), CoreError> {
+pub(crate) fn write_pin_order(conn: &Connection, ordered_ids: &[String]) -> Result<(), CoreError> {
     let mut statement = conn.prepare_cached("UPDATE pin SET sort_order = ?2 WHERE id = ?1")?;
     for (order, id) in ordered_ids.iter().enumerate() {
         statement.execute(params![id, order as i64])?;
@@ -789,7 +848,7 @@ pub(crate) fn cycle(conn: &Connection, id: &str) -> Result<Cycle, CoreError> {
     conn.query_row(&sql, [id], cycle_from_row).optional()?.ok_or_else(|| CoreError::not_found(id))
 }
 
-fn write_cycle(conn: &Connection, cycle: &Cycle) -> Result<(), CoreError> {
+pub(crate) fn write_cycle(conn: &Connection, cycle: &Cycle) -> Result<(), CoreError> {
     conn.prepare_cached(
         "INSERT INTO cycle (id, project_id, name, start_date, end_date, sort_order) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
          ON CONFLICT (id) DO UPDATE SET
@@ -821,7 +880,7 @@ pub(crate) fn module(conn: &Connection, id: &str) -> Result<Module, CoreError> {
     conn.query_row(&sql, [id], module_from_row).optional()?.ok_or_else(|| CoreError::not_found(id))
 }
 
-fn write_module(conn: &Connection, module: &Module) -> Result<(), CoreError> {
+pub(crate) fn write_module(conn: &Connection, module: &Module) -> Result<(), CoreError> {
     conn.prepare_cached(
         "INSERT INTO module (id, project_id, name, description, sort_order) VALUES (?1, ?2, ?3, ?4, ?5)
          ON CONFLICT (id) DO UPDATE SET
@@ -857,7 +916,7 @@ pub(crate) fn next_project_order(conn: &Connection) -> Result<i64, CoreError> {
     Ok(conn.query_row("SELECT COALESCE(MAX(sort_order), 0) + 1 FROM project", [], |row| row.get(0))?)
 }
 
-fn write_project(conn: &Connection, project: &Project) -> Result<(), CoreError> {
+pub(crate) fn write_project(conn: &Connection, project: &Project) -> Result<(), CoreError> {
     conn.prepare_cached(
         "INSERT INTO project (id, name, notes, archived, sort_order, created_at, key, icon, color,
                               theme_colors, theme_mode, theme_intensity, theme_grain)
@@ -952,7 +1011,7 @@ pub(crate) fn label(conn: &Connection, id: &str) -> Result<TaskLabel, CoreError>
     conn.query_row(&sql, [id], label_from_row).optional()?.ok_or_else(|| CoreError::not_found(id))
 }
 
-fn write_label(conn: &Connection, label: &TaskLabel) -> Result<(), CoreError> {
+pub(crate) fn write_label(conn: &Connection, label: &TaskLabel) -> Result<(), CoreError> {
     conn.prepare_cached(
         "INSERT INTO label (id, project_id, name, color, sort_order) VALUES (?1, ?2, ?3, ?4, ?5)
          ON CONFLICT (id) DO UPDATE SET
@@ -971,7 +1030,7 @@ pub(crate) fn next_label_order(conn: &Connection, project_id: &str) -> Result<i6
     )?)
 }
 
-fn write_task_labels(conn: &Connection, task_id: &str, label_ids: &[String]) -> Result<(), CoreError> {
+pub(crate) fn write_task_labels(conn: &Connection, task_id: &str, label_ids: &[String]) -> Result<(), CoreError> {
     conn.execute("DELETE FROM task_label WHERE task_id = ?1", [task_id])?;
     let mut statement = conn.prepare_cached("INSERT OR IGNORE INTO task_label (task_id, label_id) VALUES (?1, ?2)")?;
     for label_id in label_ids {
@@ -1025,7 +1084,7 @@ pub(crate) fn first_lane_with_status(
     Ok(conn.query_row(&sql, params![project_id, status], lane_from_row).optional()?)
 }
 
-fn write_lane(conn: &Connection, lane: &Lane) -> Result<(), CoreError> {
+pub(crate) fn write_lane(conn: &Connection, lane: &Lane) -> Result<(), CoreError> {
     conn.prepare_cached(
         "INSERT INTO lane (id, project_id, name, status, sort_order) VALUES (?1, ?2, ?3, ?4, ?5)
          ON CONFLICT (id) DO UPDATE SET
@@ -1036,7 +1095,7 @@ fn write_lane(conn: &Connection, lane: &Lane) -> Result<(), CoreError> {
     Ok(())
 }
 
-fn write_project_order(conn: &Connection, ordered_ids: &[String]) -> Result<(), CoreError> {
+pub(crate) fn write_project_order(conn: &Connection, ordered_ids: &[String]) -> Result<(), CoreError> {
     let mut statement = conn.prepare_cached("UPDATE project SET sort_order = ?2 WHERE id = ?1")?;
     for (order, id) in ordered_ids.iter().enumerate() {
         statement.execute(params![id, order as i64])?;
@@ -1044,7 +1103,7 @@ fn write_project_order(conn: &Connection, ordered_ids: &[String]) -> Result<(), 
     Ok(())
 }
 
-fn write_lane_order(conn: &Connection, ordered_ids: &[String]) -> Result<(), CoreError> {
+pub(crate) fn write_lane_order(conn: &Connection, ordered_ids: &[String]) -> Result<(), CoreError> {
     let mut statement = conn.prepare_cached("UPDATE lane SET sort_order = ?2 WHERE id = ?1")?;
     for (order, id) in ordered_ids.iter().enumerate() {
         statement.execute(params![id, order as i64])?;
@@ -1077,7 +1136,7 @@ pub(crate) fn task_ids_in_lane(conn: &Connection, lane_id: &str) -> Result<Vec<S
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-fn write_task_order(conn: &Connection, ordered_ids: &[String]) -> Result<(), CoreError> {
+pub(crate) fn write_task_order(conn: &Connection, ordered_ids: &[String]) -> Result<(), CoreError> {
     let mut statement = conn.prepare_cached("UPDATE task SET sort_order = ?2 WHERE id = ?1")?;
     for (order, id) in ordered_ids.iter().enumerate() {
         statement.execute(params![id, order as i64 + 1])?;
@@ -1097,7 +1156,7 @@ pub(crate) fn task(conn: &Connection, id: &str) -> Result<TaskItem, CoreError> {
     conn.query_row(&sql, [id], task_from_row).optional()?.ok_or_else(|| CoreError::not_found(id))
 }
 
-fn write_task(conn: &Connection, task: &TaskItem) -> Result<(), CoreError> {
+pub(crate) fn write_task(conn: &Connection, task: &TaskItem) -> Result<(), CoreError> {
     conn.prepare_cached(
         "INSERT INTO task (id, project_id, lane_id, title, notes, status, priority, due_date, sort_order,
                            created_at, completed_at, number, kind, cycle_id, module_id, archived_at,
@@ -1343,6 +1402,49 @@ pub(crate) fn delete_row(conn: &Connection, entity: &str, id: &str) -> Result<us
             return Ok(0);
         };
         feed::record_delete(conn, &Target { entity, id, project_id: &project_id })?;
+        keep_deleted(conn, entity, id, &project_id)?;
         Ok(conn.execute(&format!("DELETE FROM {table} WHERE id = ?1"), [id])?)
     })
+}
+
+/// A History entry for a deleted item that outlives it (a task's own History goes with the task),
+/// with the whole row as it was, so it can be brought back.
+fn keep_deleted(conn: &Connection, entity: &str, id: &str, project_id: &str) -> Result<(), CoreError> {
+    let Some(actor) = feed::actor(conn) else { return Ok(()) };
+    let json = |value: Result<serde_json::Value, serde_json::Error>| value.unwrap_or_default();
+    let (name, row) = match entity {
+        "project" => project(conn, id).map(|row| (row.name.clone(), json(serde_json::to_value(row))))?,
+        "lane" => lane(conn, id).map(|row| (row.name.clone(), json(serde_json::to_value(row))))?,
+        "label" => label(conn, id).map(|row| (row.name.clone(), json(serde_json::to_value(row))))?,
+        "cycle" => cycle(conn, id).map(|row| (row.name.clone(), json(serde_json::to_value(row))))?,
+        "module" => module(conn, id).map(|row| (row.name.clone(), json(serde_json::to_value(row))))?,
+        "task" => task(conn, id).map(|row| (row.title.clone(), json(serde_json::to_value(row))))?,
+        _ => (String::new(), json(serde_json::to_value(pin(conn, id)?))),
+    };
+    conn.prepare_cached(
+        "INSERT INTO entity_change (entity, entity_id, project_id, at, field, old_value, actor, device, clock, old_raw)
+         VALUES (?1, ?2, ?3, ?4, 'deleted', ?5, ?6, ?7, ?8, ?9)",
+    )?
+    .execute(params![
+        entity,
+        id,
+        project_id,
+        now_millis(),
+        name,
+        actor,
+        device_id(conn)?,
+        next_clock(conn)?,
+        row.to_string()
+    ])?;
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn tests_connection(store: &crate::store::ProjectStore) -> std::sync::MutexGuard<'_, Connection> {
+    store.tests_connection()
+}
+
+#[cfg(test)]
+pub(crate) fn tests_task(store: &crate::store::ProjectStore, id: &str) -> TaskItem {
+    task(&store.tests_connection(), id).unwrap()
 }

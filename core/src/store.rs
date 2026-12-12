@@ -929,8 +929,34 @@ impl ProjectStore {
 
 impl ProjectStore {
     /// Change feed rows after `since`, oldest first, at most `limit`, as change lines.
+    #[cfg(test)]
     pub(crate) fn changes_since(&self, since: i64, limit: u32) -> Result<Vec<serde_json::Value>, CoreError> {
-        crate::feed::since(&self.connection(), since, limit)
+        crate::feed::since(&self.connection(), since, limit, "")
+    }
+
+    /// The same, without what `device` made, for sending to that device.
+    pub(crate) fn changes_for(
+        &self,
+        since: i64,
+        limit: u32,
+        device: &str,
+    ) -> Result<Vec<serde_json::Value>, CoreError> {
+        crate::feed::since(&self.connection(), since, limit, device)
+    }
+
+    /// Applies change lines from another device or a connector (see `apply`).
+    pub(crate) fn apply_changes(&self, lines: &[serde_json::Value]) -> Result<crate::apply::Summary, CoreError> {
+        crate::apply::apply(&self.connection(), lines)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tests_connection(&self) -> MutexGuard<'_, Connection> {
+        self.connection()
+    }
+
+    /// This store's device id.
+    pub(crate) fn device(&self) -> Result<String, CoreError> {
+        db::device_id(&self.connection())
     }
 
     pub(crate) fn update_task_fields(&self, task: TaskItem, update_commit: bool) -> Result<TaskItem, CoreError> {
@@ -1000,6 +1026,7 @@ fn record(
             old_value: old.into(),
             new_value: new.into(),
             actor: actor.into(),
+            outcome: String::new(),
         },
         true,
     )
@@ -1024,6 +1051,8 @@ fn record_text(
     if let Some(last) = db::latest_change(connection, task_id)?
         && last.field == field
         && last.actor == actor
+        // Never into a change from another device, or its value would be lost.
+        && last.outcome.is_empty()
         && now - last.at < TEXT_EDIT_WINDOW_MS
     {
         return if last.old_value == new {
@@ -1213,7 +1242,7 @@ fn check_holder(
 
 /// A done or archived task has no one working on it: its claim ends, and the agent stays as the one
 /// who had it. Every path that finishes or archives a task calls this. Returns whether it ended one.
-fn end_claim_if_finished(connection: &Connection, task: &TaskItem, actor: &str) -> Result<bool, CoreError> {
+pub(crate) fn end_claim_if_finished(connection: &Connection, task: &TaskItem, actor: &str) -> Result<bool, CoreError> {
     let finished = task.status == TaskStatus::Done || task.archived_at.is_some();
     if !finished || task.agent_session == AgentSession::None {
         return Ok(false);
@@ -2654,6 +2683,17 @@ mod tests {
         find("pin", "create", None);
         find("pin", "delete", None);
         assert_eq!(find("task", "delete", None)["entity_id"], task.id.as_str());
+        // The deleted task's own History went with it; a copy of the row stays to bring it back.
+        let (name, row): (String, String) = store
+            .connection()
+            .query_row(
+                "SELECT old_value, old_raw FROM entity_change WHERE entity = 'task' AND field = 'deleted'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(name, "Ship");
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&row).unwrap()["id"], task.id.as_str());
 
         // Claims stay on this device; every line is this device's, in clock order.
         assert!(!lines.iter().any(|line| line.to_string().contains("claude")), "{lines:#?}");

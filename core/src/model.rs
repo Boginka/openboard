@@ -328,6 +328,11 @@ pub struct TaskChange {
     pub new_value: String,
     #[serde(default)]
     pub actor: String,
+    /// Empty for an edit made on this device. For one from another device or a connector:
+    /// `applied`, `older` (kept, not applied: a newer edit won), `refused` (it broke a rule), or
+    /// `renumbered`.
+    #[serde(default)]
+    pub outcome: String,
 }
 
 /// Everything a project starts with, from the New Project form in the sidebar.
