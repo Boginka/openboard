@@ -4,6 +4,7 @@ pub mod agent;
 mod apply;
 pub mod cli;
 mod clock;
+pub mod connector;
 mod db;
 mod error;
 mod feed;

@@ -289,10 +289,22 @@ pub const TOOLS: &[Tool] = &[
 /// earlier one made. The first call that fails undoes them all and names its place; nothing is
 /// saved. Deletes, export, and import aren't batched.
 pub fn run_batch(store: &Arc<ProjectStore>, calls: &[Value]) -> Result<Vec<Value>, CoreError> {
+    run_batch_checked(store, calls, &|_, _| Ok(()))
+}
+
+/// A tool call's check before it runs (a connector's permissions).
+pub type CallCheck<'a> = &'a dyn Fn(&str, &Value) -> Result<(), CoreError>;
+
+/// `run_batch`, with each call checked by `check` before it runs.
+pub fn run_batch_checked(
+    store: &Arc<ProjectStore>,
+    calls: &[Value],
+    check: CallCheck,
+) -> Result<Vec<Value>, CoreError> {
     store.connection().execute_batch("BEGIN IMMEDIATE")?;
     let mut answers: Vec<Value> = Vec::with_capacity(calls.len());
     for (index, call_line) in calls.iter().enumerate() {
-        let answer = batch_call(store, call_line, &answers);
+        let answer = batch_call(store, call_line, &answers, check);
         match answer {
             Ok(answer) => answers.push(answer),
             Err(error) => {
@@ -309,7 +321,12 @@ pub fn run_batch(store: &Arc<ProjectStore>, calls: &[Value]) -> Result<Vec<Value
     Ok(answers)
 }
 
-fn batch_call(store: &Arc<ProjectStore>, line: &Value, answers: &[Value]) -> Result<Value, CoreError> {
+fn batch_call(
+    store: &Arc<ProjectStore>,
+    line: &Value,
+    answers: &[Value],
+    check: CallCheck,
+) -> Result<Value, CoreError> {
     let tool = line
         .get("tool")
         .and_then(Value::as_str)
@@ -324,6 +341,7 @@ fn batch_call(store: &Arc<ProjectStore>, line: &Value, answers: &[Value]) -> Res
         return Err(CoreError::invalid("'args' is an object."));
     }
     fill_references(&mut args, answers)?;
+    check(tool, &args)?;
     call(store, tool, &args)
 }
 
@@ -1461,6 +1479,8 @@ pub enum Command {
     Apply,
     /// Tool calls as JSON lines on stdin, run in one transaction.
     Batch,
+    /// `openboard connector …`, its words as given.
+    Connector(Vec<String>),
     /// Delete needs `--yes`; without it the command explains instead.
     Refused(String),
 }
@@ -1476,6 +1496,9 @@ fn looks_like_option(value: &str) -> bool {
 /// is taken out before this.
 pub fn parse_command(args: &[String]) -> Result<Command, CoreError> {
     let Some((command, rest)) = args.split_first() else { return Ok(Command::Help) };
+    if command == "connector" {
+        return Ok(Command::Connector(rest.to_vec()));
+    }
     let mut positional = Vec::new();
     let mut options = Map::new();
     let mut index = 0;

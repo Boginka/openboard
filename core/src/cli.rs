@@ -32,10 +32,20 @@ pub fn run(mut args: Vec<String>) -> i32 {
     if !std::path::Path::new(&store_path).exists() {
         return fail(&format!("No OpenBoard data at {store_path}. Open the app once, or pass --store <path>."));
     }
-    let store = match ProjectStore::open(store_path) {
+    let store = match ProjectStore::open(store_path.clone()) {
         Ok(store) => store,
         Err(error) => return fail(&error.to_string()),
     };
+    // A connector the runner started may do only what it asked for when it was added.
+    let connector = match running_connector(&store_path) {
+        Ok(connector) => connector,
+        Err(error) => return fail(&error.to_string()),
+    };
+    if let Some(manifest) = &connector
+        && let Err(error) = check_command(manifest, &command)
+    {
+        return fail(&error.to_string());
+    }
     match command {
         Command::Mcp => {
             store.set_actor("mcp");
@@ -69,8 +79,19 @@ pub fn run(mut args: Vec<String>) -> i32 {
         }
         Command::Batch => {
             store.set_actor(cli_actor());
-            batch_stdin(&store)
+            batch_stdin(&store, connector.as_ref())
         }
+        Command::Connector(words) => match crate::connector::command::run(&store, &store_path, &words) {
+            Ok(Value::String(text)) => {
+                print!("{text}");
+                0
+            }
+            Ok(value) => {
+                println!("{}", serde_json::to_string_pretty(&value).unwrap_or_default());
+                0
+            }
+            Err(error) => fail(&error.to_string()),
+        },
         Command::Help | Command::Refused(_) => 0,
     }
 }
@@ -101,7 +122,28 @@ fn apply_stdin(store: &std::sync::Arc<ProjectStore>) -> i32 {
 
 /// `openboard batch`: tool calls on stdin, one JSON object per line, run in one transaction; prints
 /// every call's answer in order, or the first failure with nothing saved.
-fn batch_stdin(store: &std::sync::Arc<ProjectStore>) -> i32 {
+/// The connector this command runs for (`OPENBOARD_CONNECTOR`, set by the runner), if any.
+fn running_connector(store_path: &str) -> Result<Option<crate::connector::Manifest>, crate::CoreError> {
+    let Some(id) = std::env::var("OPENBOARD_CONNECTOR").ok().filter(|id| !id.is_empty()) else { return Ok(None) };
+    let installed = crate::connector::Connectors::for_store(store_path).get(&id).map_err(|_| {
+        crate::CoreError::InvalidInput { message: format!("OPENBOARD_CONNECTOR names '{id}', which isn't installed.") }
+    })?;
+    Ok(Some(installed.manifest))
+}
+
+fn check_command(manifest: &crate::connector::Manifest, command: &Command) -> Result<(), crate::CoreError> {
+    use crate::connector::guard;
+    match command {
+        Command::Tool(tool, args) => guard::check_tool(manifest, tool, args),
+        Command::Changes { connector, .. } => guard::check_changes(manifest, connector),
+        Command::Apply => guard::check_apply(manifest),
+        Command::Mcp => Err(guard::refuse(manifest, "serve MCP")),
+        Command::Connector(_) => Err(guard::refuse(manifest, "add, change, or run connectors")),
+        Command::Batch | Command::Help | Command::Refused(_) => Ok(()),
+    }
+}
+
+fn batch_stdin(store: &std::sync::Arc<ProjectStore>, connector: Option<&crate::connector::Manifest>) -> i32 {
     let mut calls = Vec::new();
     for (index, line) in std::io::stdin().lock().lines().enumerate() {
         let Ok(line) = line else { return fail("Couldn't read the calls from stdin.") };
@@ -113,7 +155,11 @@ fn batch_stdin(store: &std::sync::Arc<ProjectStore>) -> i32 {
             Err(error) => return fail(&format!("Line {} isn't JSON ({error}). Nothing was saved.", index + 1)),
         }
     }
-    match agent::run_batch(store, &calls) {
+    let check = |tool: &str, args: &Value| match connector {
+        Some(manifest) => crate::connector::guard::check_tool(manifest, tool, args),
+        None => Ok(()),
+    };
+    match agent::run_batch_checked(store, &calls, &check) {
         Ok(answers) => {
             let answer = serde_json::json!({ "calls": answers.len(), "answers": answers });
             println!("{}", serde_json::to_string_pretty(&answer).unwrap_or_default());

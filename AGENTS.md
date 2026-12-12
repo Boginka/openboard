@@ -90,8 +90,22 @@ openboard batch < CALLS                             many calls, one transaction:
                                                     {"tool": "update_task", "args": {"id": "WEB-12", …}};
                                                     "$1.id" is call 1's answer's id; the first failure
                                                     saves nothing (no delete, export, or import)
+openboard connector list | show ID                  installed connectors, their settings and last run
+openboard connector add FOLDER [--yes]              shows what it asks for; --yes adds it (an update
+                                                    keeps its settings and secrets)
+openboard connector set ID KEY [VALUE] [--project P] [--unset]
+                                                    a setting; a secret is read from stdin
+openboard connector enable|disable ID [--project P] turn it, or its work for a project, on or off
+openboard connector every ID 10m|default            run a scheduled connector less often
+openboard connector run ID [--check | --options NAME | --action ID [--input PATH]]
+openboard connector log ID | remove ID --yes
 openboard mcp                                       run as an MCP server on stdin and stdout
 ```
+
+A connector is a folder with `connector.json` and a program, kept beside the store (`Connectors/`).
+When it runs, it gets `OPENBOARD` (this command), `OPENBOARD_STORE`, `OPENBOARD_CONNECTOR`, and
+`OPENBOARD_ACTOR` set to its id, its settings as JSON on stdin, and may only make the calls its
+permissions allow (`read`, `write-tasks`, `links`, `create`, `delete`, `apply`).
 
 Notes are Markdown (headings, lists, `- [ ]` checklists, quotes, code, bold, italic, links); the app shows them formatted.
 

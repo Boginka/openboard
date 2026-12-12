@@ -27,6 +27,9 @@ let package = Package(
                 .linkedLibrary("iconv"),
                 // The core uses the system's SQLite (see core/Cargo.toml).
                 .linkedLibrary("sqlite3"),
+                // Connector secrets go to the Keychain (keyring, see core/Cargo.toml).
+                .linkedFramework("Security"),
+                .linkedFramework("CoreFoundation"),
             ]
         ),
         .target(
