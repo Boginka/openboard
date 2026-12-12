@@ -406,12 +406,15 @@ mod tests {
     }
 
     #[test]
-    fn the_sample_connector_is_valid() {
+    fn the_sample_connectors_are_valid() {
         let manifest = Manifest::parse(include_str!("../../../samples/connector/inbox/connector.json")).unwrap();
         assert_eq!((manifest.id.as_str(), manifest.mode), ("inbox", Mode::Schedule));
         assert!(
             manifest.program(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../samples/connector/inbox"))).is_ok()
         );
+        let sync = Manifest::parse(include_str!("../../../samples/connector/s3/connector.json")).unwrap();
+        assert_eq!((sync.id.as_str(), sync.settings.len()), ("s3", 8));
+        assert!(sync.program(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../samples/connector/s3"))).is_ok());
     }
 
     #[test]

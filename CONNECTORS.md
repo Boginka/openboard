@@ -16,6 +16,10 @@ openboard connector enable inbox
 openboard connector run inbox
 ```
 
+`samples/connector/s3/` is a bigger one: it syncs boards between devices through any
+S3-compatible bucket (Cloudflare R2, Backblaze B2, MinIO, AWS S3), encrypted on the device. It shows
+secrets, Test Connection, the change feed with a saved place, and `apply`.
+
 Contract version: **1**.
 
 ## The folder
