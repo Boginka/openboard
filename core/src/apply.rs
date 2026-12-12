@@ -16,7 +16,9 @@ use crate::clock::{Clock, is_device_id};
 use crate::db;
 use crate::error::CoreError;
 use crate::feed;
-use crate::model::{Cycle, Lane, Module, Pin, PinKind, Priority, Project, TaskItem, TaskKind, TaskLabel, TaskStatus};
+use crate::model::{
+    Cycle, ItemLink, Lane, Module, Pin, PinKind, Priority, Project, TaskItem, TaskKind, TaskLabel, TaskStatus,
+};
 
 /// One change line, read from JSON.
 #[derive(Debug, Clone)]
@@ -62,7 +64,7 @@ impl Line {
             Some(clock) if clock.device == line.device => {}
             _ => return Err(format!("'{}' is not a clock of device {}.", line.clock, line.device)),
         }
-        if !["project", "lane", "label", "cycle", "module", "task", "pin"].contains(&line.entity.as_str()) {
+        if !["project", "lane", "label", "cycle", "module", "task", "pin", "link"].contains(&line.entity.as_str()) {
             return Err(format!("Unknown kind of item '{}'.", line.entity));
         }
         if !["create", "set", "archive", "restore", "delete", "order"].contains(&line.op.as_str()) {
@@ -228,6 +230,7 @@ fn table(entity: &str) -> Result<&'static str, CoreError> {
         "module" => "module",
         "task" => "task",
         "pin" => "pin",
+        "link" => "item_link",
         other => return Err(CoreError::invalid(format!("Unknown kind of item '{other}'."))),
     })
 }
@@ -314,6 +317,11 @@ fn create(conn: &Connection, line: &Line, summary: &mut Summary) -> Result<(), C
             required_name(&module.name, "A module name")?;
             require_project(conn, &module.project_id)?;
             db::write_module(conn, &module)?;
+        }
+        "link" => {
+            let link: ItemLink = from_value(Value::Object(row), "link")?;
+            crate::store::check_new_link(conn, &link)?;
+            db::write_item_link(conn, &link)?;
         }
         "pin" => {
             let pin: Pin = from_value(Value::Object(row), "pin")?;
@@ -449,6 +457,7 @@ fn set(conn: &Connection, line: &Line, summary: &mut Summary) -> Result<(), Core
             db::write_module(conn, &module)?;
         }
         "pin" => return Err(CoreError::invalid("A pin changes only by its order.")),
+        "link" => return Err(CoreError::invalid("A link is removed and added, never changed.")),
         other => return Err(CoreError::invalid(format!("Unknown kind of item '{other}'."))),
     }
     record(conn, line, "applied", shown, "")
@@ -683,6 +692,7 @@ fn row_map(conn: &Connection, entity: &str, id: &str) -> Result<Map<String, Valu
         "cycle" => to_map(&db::cycle(conn, id)?),
         "module" => to_map(&db::module(conn, id)?),
         "task" => to_map(&db::task(conn, id)?),
+        "link" => to_map(&db::item_link(conn, id)?),
         _ => Map::new(),
     })
 }
@@ -915,6 +925,45 @@ mod tests {
         assert_eq!(archived[0].id, gone.id);
         assert!(history(&b, &gone.id).iter().any(|(field, _, _, reason)| field == "deleted" && !reason.is_empty()));
         assert_eq!(b.tasks(project.id.clone()).unwrap()[0].title, "Still needed");
+    }
+
+    #[test]
+    fn links_sync_both_ways_and_a_loop_is_refused() {
+        use crate::model::LinkKind;
+        let (a, b) = (store(), store());
+        let project = a.create_project("Web".into()).unwrap();
+        let todo = lane(&a, &project, TaskStatus::Todo).id;
+        let first = a.create_task(todo.clone(), "First".into(), false).unwrap();
+        let second = a.create_task(todo, "Second".into(), false).unwrap();
+        let blocks = a.create_item_link(first.id.clone(), LinkKind::Blocks, Some(second.id.clone()), None).unwrap();
+        a.create_item_link(first.id.clone(), LinkKind::Evidence, None, Some("https://example.com".into())).unwrap();
+        let summary = sync(&a, &b);
+        assert_eq!(summary.refused, 0, "{summary:?}");
+        assert_eq!(b.item_links(None).unwrap().len(), 2);
+        assert_eq!(b.blocked_task_ids(Some(project.id.clone())).unwrap(), std::slice::from_ref(&second.id));
+
+        // Each device adds the other half of a loop; the second one to arrive is refused.
+        tick();
+        b.delete_item_link(blocks.id.clone()).unwrap();
+        b.create_item_link(second.id.clone(), LinkKind::Blocks, Some(first.id.clone()), None).unwrap();
+        tick();
+        let summary = sync(&b, &a);
+        assert_eq!(summary.refused, 0, "{summary:?}");
+        let links = a.item_links(Some(first.id.clone())).unwrap();
+        assert!(links.iter().all(|link| link.id != blocks.id), "the delete came over");
+        assert_eq!(a.blocked_task_ids(Some(project.id.clone())).unwrap(), std::slice::from_ref(&first.id));
+
+        let c = store();
+        sync(&a, &c);
+        let device = a.device().unwrap();
+        let clock = crate::clock::Clock { wall: crate::db::now_millis() + 10, counter: 0, device: device.clone() };
+        let loop_back = json!({ "id": format!("{device}:9001"), "clock": clock.to_string(), "at": clock.wall,
+            "device": device, "actor": "test", "entity": "link", "entity_id": "loop", "project_id": project.id,
+            "op": "create", "new": { "id": "loop", "source_item": first.id, "kind": "blocks",
+            "target_item": second.id, "target_ref": null, "created_at": 1 } });
+        let summary = c.apply_changes(&[loop_back]).unwrap();
+        assert_eq!(summary.refused, 1, "{summary:?}");
+        assert!(summary.refusals[0].reason.contains("cycle"), "{summary:?}");
     }
 
     #[test]

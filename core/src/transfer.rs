@@ -117,14 +117,20 @@ fn record_replaced(connection: &Connection, file: &ExportFile) -> Result<(), Cor
         .chain(file.modules.iter().map(|item| item.id.as_str()))
         .chain(file.tasks.iter().map(|item| item.id.as_str()))
         .chain(file.pins.iter().map(|item| item.id.as_str()))
+        .chain(file.links.iter().map(|item| item.id.as_str()))
         .collect();
     let kept_projects: HashSet<&str> = file.projects.iter().map(|project| project.id.as_str()).collect();
-    for entity in ["project", "pin", "task", "label", "cycle", "module", "lane"] {
-        let column = if entity == "project" { "id" } else { "project_id" };
-        let rows: Vec<(String, String)> = connection
-            .prepare(&format!("SELECT id, {column} FROM {entity}"))?
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-            .collect::<Result<_, _>>()?;
+    for entity in ["project", "link", "pin", "task", "label", "cycle", "module", "lane"] {
+        let sql = match entity {
+            "project" => "SELECT id, id FROM project".to_string(),
+            "link" => {
+                "SELECT item_link.id, task.project_id FROM item_link JOIN task ON task.id = item_link.source_item"
+                    .to_string()
+            }
+            _ => format!("SELECT id, project_id FROM {entity}"),
+        };
+        let rows: Vec<(String, String)> =
+            connection.prepare(&sql)?.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<Result<_, _>>()?;
         for (id, project_id) in rows {
             // Rows of a project that goes are covered by the project's own delete.
             if kept.contains(id.as_str()) || (entity != "project" && !kept_projects.contains(project_id.as_str())) {

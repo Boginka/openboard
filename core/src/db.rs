@@ -360,7 +360,18 @@ pub(crate) fn item_link(conn: &Connection, id: &str) -> Result<ItemLink, CoreErr
     .ok_or_else(|| CoreError::not_found(id))
 }
 
+/// Saves a link and records it in the change feed (as `link`, in its source task's project).
 pub(crate) fn upsert_item_link(conn: &Connection, link: &ItemLink) -> Result<(), CoreError> {
+    in_write(conn, || {
+        let before = item_link(conn, &link.id).ok();
+        write_item_link(conn, link)?;
+        let project_id = task(conn, &link.source_item)?.project_id;
+        let target = Target { entity: "link", id: &link.id, project_id: &project_id };
+        feed::record_row(conn, &target, before.as_ref(), link, &[])
+    })
+}
+
+pub(crate) fn write_item_link(conn: &Connection, link: &ItemLink) -> Result<(), CoreError> {
     conn.prepare_cached(
         "INSERT INTO item_link (id, source_item, kind, target_item, target_ref, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -374,8 +385,7 @@ pub(crate) fn upsert_item_link(conn: &Connection, link: &ItemLink) -> Result<(),
 }
 
 pub(crate) fn delete_item_link(conn: &Connection, id: &str) -> Result<bool, CoreError> {
-    let deleted = conn.prepare_cached("DELETE FROM item_link WHERE id = ?1")?.execute([id])?;
-    Ok(deleted > 0)
+    Ok(delete_row(conn, "link", id)? > 0)
 }
 
 pub(crate) fn blocks_targets(conn: &Connection, source_item: &str) -> Result<Vec<String>, CoreError> {
@@ -1448,17 +1458,24 @@ pub(crate) fn set_pin_order(conn: &Connection, ordered_ids: &[String]) -> Result
     })
 }
 
-/// Deletes one row of `entity` (`project`, `lane`, `label`, `cycle`, `module`, `task`, `pin`), which
-/// is also its table, and records it. Returns how many rows went (0 or 1). What the database removes
+/// Deletes one row of `entity` (`project`, `lane`, `label`, `cycle`, `module`, `task`, `pin`, or
+/// `link`, whose table is `item_link`), and records it. Returns how many rows went (0 or 1). What the database removes
 /// with it (a project's lanes and tasks, a task's labels) goes the same way on every device.
 pub(crate) fn delete_row(conn: &Connection, entity: &str, id: &str) -> Result<usize, CoreError> {
-    let column = if entity == "project" { "id" } else { "project_id" };
-    let table = match entity {
-        "project" | "lane" | "label" | "cycle" | "module" | "task" | "pin" => entity,
+    let (table, sql) = match entity {
+        "project" => ("project", "SELECT id FROM project WHERE id = ?1".to_string()),
+        "lane" | "label" | "cycle" | "module" | "task" | "pin" => {
+            (entity, format!("SELECT project_id FROM {entity} WHERE id = ?1"))
+        }
+        // A link belongs to its source task's project.
+        "link" => (
+            "item_link",
+            "SELECT task.project_id FROM item_link JOIN task ON task.id = item_link.source_item WHERE item_link.id = ?1"
+                .to_string(),
+        ),
         _ => return Err(CoreError::invalid(format!("Unknown kind of item '{entity}'."))),
     };
     in_write(conn, || {
-        let sql = format!("SELECT {column} FROM {table} WHERE id = ?1");
         let Some(project_id) = conn.query_row(&sql, [id], |row| row.get::<_, String>(0)).optional()? else {
             return Ok(0);
         };
@@ -1480,6 +1497,7 @@ fn keep_deleted(conn: &Connection, entity: &str, id: &str, project_id: &str) -> 
         "cycle" => cycle(conn, id).map(|row| (row.name.clone(), json(serde_json::to_value(row))))?,
         "module" => module(conn, id).map(|row| (row.name.clone(), json(serde_json::to_value(row))))?,
         "task" => task(conn, id).map(|row| (row.title.clone(), json(serde_json::to_value(row))))?,
+        "link" => item_link(conn, id).map(|row| (row.kind.as_str().to_string(), json(serde_json::to_value(row))))?,
         _ => (String::new(), json(serde_json::to_value(pin(conn, id)?))),
     };
     conn.prepare_cached(

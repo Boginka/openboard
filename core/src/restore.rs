@@ -12,7 +12,7 @@ use crate::apply::{from_value, to_map, with_field};
 use crate::db;
 use crate::error::CoreError;
 use crate::feed::{self, Target};
-use crate::model::{Cycle, Lane, Module, Pin, Priority, Project, TaskItem, TaskKind, TaskLabel, TaskStatus};
+use crate::model::{Cycle, ItemLink, Lane, Module, Pin, Priority, Project, TaskItem, TaskKind, TaskLabel, TaskStatus};
 use crate::store::ProjectStore;
 
 struct Entry {
@@ -181,6 +181,7 @@ fn to_map_of(store: &ProjectStore, entity: &str, id: &str) -> serde_json::Map<St
         "cycle" => db::cycle(&connection, id).map(|row| to_map(&row)),
         "module" => db::module(&connection, id).map(|row| to_map(&row)),
         "task" => db::task(&connection, id).map(|row| to_map(&row)),
+        "link" => db::item_link(&connection, id).map(|row| to_map(&row)),
         _ => db::pins(&connection, None)
             .map(|pins| pins.into_iter().find(|pin| pin.id == id).map(|pin| to_map(&pin)).unwrap_or_default()),
     }
@@ -250,6 +251,11 @@ fn recreate(store: &ProjectStore, entity: &str, row: Value) -> Result<(), CoreEr
             drop(connection);
             store.pin_item(pin.kind, pin.item_id).map(drop)
         }
+        "link" => {
+            let link: ItemLink = from_value(row, "link")?;
+            crate::store::check_new_link(&connection, &link)?;
+            db::upsert_item_link(&connection, &link)
+        }
         other => Err(CoreError::invalid(format!("A deleted {other} can't come back."))),
     }
 }
@@ -263,6 +269,7 @@ fn bring_back_task(store: &ProjectStore, task: TaskItem) -> Result<(), CoreError
     db::in_write(&connection, || {
         let restored = TaskItem { archived_at: None, ..task.clone() };
         resend_task(&connection, &restored)?;
+        resend_links(&connection, &[&restored.id])?;
         db::upsert_task(&connection, &restored)?;
         let change = crate::model::TaskChange {
             task_id: task.id.clone(),
@@ -282,6 +289,18 @@ fn resend_task(connection: &rusqlite::Connection, task: &TaskItem) -> Result<(),
     let target = Target { entity: "task", id: &task.id, project_id: &task.project_id };
     feed::record_row(connection, &target, None, task, &[])?;
     feed::record_labels(connection, &target, Vec::new(), task.label_ids.clone())
+}
+
+/// Links of `task_ids` went with them there; they go out after the tasks, so both ends are there.
+fn resend_links(connection: &rusqlite::Connection, task_ids: &[&str]) -> Result<(), CoreError> {
+    let mut sent = std::collections::HashSet::new();
+    let links = task_ids.iter().map(|id| db::item_links(connection, Some(id))).collect::<Result<Vec<_>, _>>()?;
+    for link in links.into_iter().flatten().filter(|link| sent.insert(link.id.clone())) {
+        let project_id = db::task(connection, &link.source_item)?.project_id;
+        let target = Target { entity: "link", id: &link.id, project_id: &project_id };
+        feed::record_row(connection, &target, None, &link, &[])?;
+    }
+    Ok(())
 }
 
 /// A project another device deleted (and with it its lanes, labels, modules, and tasks) comes back
@@ -306,9 +325,12 @@ fn bring_back_project(store: &ProjectStore, id: &str) -> Result<(), CoreError> {
         for module in db::modules(&connection, Some(id))? {
             feed::record_row(&connection, &target("module", &module.id, id), None, &module, &[])?;
         }
-        for task in db::all_tasks(&connection)?.into_iter().filter(|task| task.project_id == id) {
-            resend_task(&connection, &task)?;
+        let tasks: Vec<TaskItem> =
+            db::all_tasks(&connection)?.into_iter().filter(|task| task.project_id == id).collect();
+        for task in &tasks {
+            resend_task(&connection, task)?;
         }
+        resend_links(&connection, &tasks.iter().map(|task| task.id.as_str()).collect::<Vec<_>>())?;
         for pin in db::pins(&connection, Some(id))? {
             feed::record_row(&connection, &target("pin", &pin.id, id), None, &pin, &[])?;
         }
@@ -438,6 +460,9 @@ mod tests {
         let (a, b) = (store(), store());
         let project = a.create_project("Web".into()).unwrap();
         let made = a.create_task(lane(&a, &project, TaskStatus::Todo).id, "Ship".into(), false).unwrap();
+        let first = a.create_task(lane(&a, &project, TaskStatus::Todo).id, "First".into(), false).unwrap();
+        // A link between two of its tasks goes out after both tasks.
+        a.create_item_link(made.id.clone(), crate::model::LinkKind::Relates, Some(first.id.clone()), None).unwrap();
         a.create_label(project.id.clone(), "Bug".into(), "red".into()).unwrap();
         sync(&a, &b);
         tick();
@@ -456,6 +481,7 @@ mod tests {
         let summary = sync(&b, &a);
         assert_eq!(summary.refused, 0, "{summary:?}");
         for store in [&a, &b] {
+            assert_eq!(store.item_links(None).unwrap().len(), 1, "the link between its tasks came back");
             assert!(!db::project(&store.connection(), &project.id).unwrap().archived);
             assert_eq!(store.labels(project.id.clone()).unwrap().len(), 1);
             assert_eq!(task(store, &made.id).title, "Ship");

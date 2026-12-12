@@ -1012,6 +1012,39 @@ fn task_key(connection: &Connection, task: &TaskItem) -> String {
 }
 
 /// Adding `source -> target` creates a cycle iff `source` is already reachable from `target` via `blocks`.
+/// The checks `create_item_link` makes, for a link that comes whole (from another device, or brought
+/// back from History): both tasks here, the kind's target, no copy of it, and no loop of `blocks`.
+pub(crate) fn check_new_link(connection: &Connection, link: &ItemLink) -> Result<(), CoreError> {
+    db::task(connection, &link.source_item)?;
+    match link.kind {
+        LinkKind::Blocks | LinkKind::Relates => {
+            let target = link
+                .target_item
+                .as_deref()
+                .filter(|_| link.target_ref.is_none())
+                .ok_or_else(|| CoreError::invalid("A link between items needs a target item."))?;
+            if target == link.source_item {
+                return Err(CoreError::invalid("A work item cannot link to itself."));
+            }
+            db::task(connection, target)?;
+            if db::item_link_exists(connection, &link.source_item, link.kind, Some(target), None)? {
+                return Err(CoreError::invalid("That link already exists."));
+            }
+            if link.kind == LinkKind::Blocks && creates_blocks_cycle(connection, &link.source_item, target)? {
+                return Err(CoreError::invalid("That link would create a blocking cycle."));
+            }
+        }
+        LinkKind::Evidence => {
+            let reference = link.target_ref.as_deref().filter(|_| link.target_item.is_none()).unwrap_or("");
+            required_text(reference, "Evidence reference")?;
+            if db::item_link_exists(connection, &link.source_item, link.kind, None, Some(reference))? {
+                return Err(CoreError::invalid("That link already exists."));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn creates_blocks_cycle(connection: &Connection, source: &str, target: &str) -> Result<bool, CoreError> {
     let mut visited = HashSet::new();
     let mut queue = VecDeque::new();
