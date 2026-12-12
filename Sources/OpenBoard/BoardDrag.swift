@@ -18,6 +18,8 @@ final class BoardGeometry {
     var viewports: [String: CGRect] = [:]
     var lanes: [String: CGRect] = [:]
     private(set) var cards: [String: CGRect] = [:]
+    private(set) var cellCards: [String: [String: CGRect]] = [:]
+    var cellMeta: [String: (laneID: String, swimlaneKey: String)] = [:]
     private var cardMeasurements: [String: [UUID: (generation: Int, frame: CGRect, laneID: String?)]] = [:]
     private var contentOrigins: [String: CGPoint] = [:]
     private var nextGeneration = 0
@@ -54,12 +56,25 @@ final class BoardGeometry {
     }
 
     private func resolveCard(_ id: String) {
-        guard let measurement = cardMeasurements[id]?.values.max(by: { $0.generation < $1.generation }) else {
+        guard let measurements = cardMeasurements[id], !measurements.isEmpty else {
             cards[id] = nil
+            for key in cellCards.keys { cellCards[key]?[id] = nil }
             return
         }
-        let origin = measurement.laneID.flatMap { contentOrigins[$0] } ?? .zero
-        cards[id] = measurement.frame.offsetBy(dx: origin.x, dy: origin.y)
+        if let latest = measurements.values.max(by: { $0.generation < $1.generation }) {
+            let origin = latest.laneID.flatMap { contentOrigins[$0] } ?? .zero
+            cards[id] = latest.frame.offsetBy(dx: origin.x, dy: origin.y)
+        }
+        var activeKeys: Set<String> = []
+        for measurement in measurements.values {
+            guard let targetKey = measurement.laneID else { continue }
+            activeKeys.insert(targetKey)
+            let origin = contentOrigins[targetKey] ?? .zero
+            cellCards[targetKey, default: [:]][id] = measurement.frame.offsetBy(dx: origin.x, dy: origin.y)
+        }
+        for key in cellCards.keys where !activeKeys.contains(key) {
+            cellCards[key]?[id] = nil
+        }
     }
 
     var placeholders: [String: BoardPlaceholder] = [:]
@@ -110,11 +125,14 @@ final class BoardDrag: NSObject {
     var viewportWidth: CGFloat = 0
     var scrollBy: ((CGFloat) -> Bool)?
     var scrollLaneBy: [String: (CGFloat) -> Bool] = [:]
+    var scrollSwimlanesBy: ((CGFloat) -> Bool)?
+    var swimlanesViewport: CGRect?
     private var displayLink: CADisplayLink?
     private weak var model: AppModel?
     private var session = UUID()
     private var lastFrameTime: CFTimeInterval?
     private var origin: CGPoint = .zero
+    private var sourceTargetKey: String?
     private var retargetScheduled = false
     private var pendingDrop: TaskItem?
     private var pendingCompletion: BoardDropCompletion?
@@ -130,17 +148,36 @@ final class BoardDrag: NSObject {
 
     /// Resolve the initial card once; subsequent events retain it even when its lazy row disappears.
     func update(location: CGPoint, start: CGPoint, model: AppModel) {
-        guard let task = pointer.task ?? model.tasks.first(where: {
+        if let task = pointer.task {
+            update(task, location: location, start: start, model: model)
+            return
+        }
+        if !geometry.cellMeta.isEmpty {
+            if let swimlanesViewport, !swimlanesViewport.contains(start) { return }
+            for (targetKey, meta) in geometry.cellMeta {
+                guard geometry.viewports[targetKey]?.contains(start) == true,
+                      let frames = geometry.cellCards[targetKey],
+                      let hit = frames.first(where: { $0.value.contains(start) }),
+                      let task = model.tasks.first(where: { $0.id == hit.key })
+                else { continue }
+                update(task, location: location, start: start,
+                       sourceTargetKey: targetKey, sourceSwimlaneKey: meta.swimlaneKey, model: model)
+                return
+            }
+            return
+        }
+        guard let task = model.tasks.first(where: {
             geometry.cards[$0.id]?.contains(start) == true
                 && geometry.viewports[$0.laneId]?.contains(start) == true
         }) else { return }
         update(task, location: location, start: start, model: model)
     }
 
-    func update(_ task: TaskItem, location: CGPoint, start: CGPoint, model: AppModel) {
+    func update(_ task: TaskItem, location: CGPoint, start: CGPoint,
+                sourceTargetKey: String? = nil, sourceSwimlaneKey: String? = nil, model: AppModel) {
         if pointer.task == nil {
             guard pointer.landing == nil else { return }
-            begin(task, at: start, model: model)
+            begin(task, at: start, sourceTargetKey: sourceTargetKey, sourceSwimlaneKey: sourceSwimlaneKey, model: model)
         }
         guard pointer.task?.id == task.id, pointer.landing == nil, model.dragging?.isLanding != true else { return }
         pointer.location = location
@@ -155,18 +192,26 @@ final class BoardDrag: NSObject {
         guard pointer.task?.id == task.id, pointer.landing == nil, let dragging = model.dragging else { return }
         stopAutoScroll()
         if let target = dragging.target, let lane = model.lanes.first(where: { $0.id == target.laneID }) {
+            let targetKey = target.targetKey
             model.dragging?.isLanding = true
-            guard let placeholder = geometry.placeholders[lane.id], placeholder.slot == target.slot else {
+            guard let placeholder = geometry.placeholders[targetKey], placeholder.slot == target.slot else {
                 // A fast release can precede the placeholder's first layout. Continue from its
                 // geometry callback instead of inventing a landing point or cancelling the drop.
                 pendingDrop = task
                 return
             }
             pendingDrop = nil
-            let others = otherCards(in: lane, without: task.id, model: model)
+            let others = otherCards(inTargetKey: targetKey, lane: lane, without: task.id, model: model)
             let all = model.tasks(in: lane).filter { $0.id != task.id }
-            let index = target.slot < others.count
-                ? all.firstIndex { $0.id == others[target.slot].id } ?? all.count : all.count
+            let index: Int
+            if target.slot < others.count {
+                index = all.firstIndex { $0.id == others[target.slot].id } ?? all.count
+            } else if let last = others.last, let lastIndex = all.firstIndex(where: { $0.id == last.id }) {
+                index = lastIndex + 1
+            } else {
+                index = all.count
+            }
+            let swimlaneChange = Self.swimlaneChange(from: dragging.sourceSwimlaneKey, to: target.swimlaneKey)
             let token = session
             let revision = model.taskRevision
             model.dragging?.isLanding = true
@@ -191,7 +236,7 @@ final class BoardDrag: NSObject {
                 completion.finishIfReady()
             }
             Task {
-                let result = await model.boardMoveWriter.move(task.id, to: lane.id, at: index)
+                let result = await model.boardMoveWriter.move(task.id, to: lane.id, at: index, swimlaneChange: swimlaneChange)
                 // Reflow as soon as the commit succeeds, concurrently with the remaining glide.
                 // Only the visual handoff waits for both events; no second delayed lane animation.
                 if case .success(let saved) = result {
@@ -212,7 +257,8 @@ final class BoardDrag: NSObject {
             model.dragging?.target = nil
             model.dragging?.isLanding = true
         }
-        glide(to: geometry.cards[taskID]?.origin ?? origin) { [self] in
+        let home = sourceTargetKey.flatMap { geometry.cellCards[$0]?[taskID]?.origin } ?? geometry.cards[taskID]?.origin ?? origin
+        glide(to: home) { [self] in
             guard session == token else { return }
             finishLanding(taskID, model: model)
         }
@@ -225,10 +271,12 @@ final class BoardDrag: NSObject {
         end(task, model: model)
     }
 
-    private func begin(_ task: TaskItem, at start: CGPoint, model: AppModel) {
-        guard let frame = geometry.cards[task.id] else { return }
+    private func begin(_ task: TaskItem, at start: CGPoint, sourceTargetKey: String? = nil,
+                       sourceSwimlaneKey: String? = nil, model: AppModel) {
+        guard let frame = sourceTargetKey.flatMap({ geometry.cellCards[$0]?[task.id] }) ?? geometry.cards[task.id] else { return }
         session = UUID()
         origin = frame.origin
+        self.sourceTargetKey = sourceTargetKey
         geometry.placeholders = [:]
         pointer.task = task
         pointer.size = frame.size
@@ -236,7 +284,7 @@ final class BoardDrag: NSObject {
         pointer.isLifted = false
         model.selectedTaskID = nil
         withAnimation(Board.motion) {
-            model.dragging = DraggedTask(taskID: task.id, height: frame.height)
+            model.dragging = DraggedTask(taskID: task.id, height: frame.height, sourceSwimlaneKey: sourceSwimlaneKey)
         }
         Task { [pointer] in
             withAnimation(.smooth(duration: 0.16)) { pointer.isLifted = true }
@@ -265,11 +313,31 @@ final class BoardDrag: NSObject {
 
     private func target(at location: CGPoint, dragging: DraggedTask, model: AppModel) -> DropTarget? {
         let reach = Board.laneSpacing / 2 + 1
+        if !geometry.cellMeta.isEmpty {
+            if let swimlanesViewport, !swimlanesViewport.insetBy(dx: -reach, dy: 0).contains(location) {
+                return nil
+            }
+            guard let hit = geometry.cellMeta.first(where: { key, _ in
+                guard let rawViewport = geometry.viewports[key] else { return false }
+                let clipped = swimlanesViewport.map { rawViewport.intersection($0) } ?? rawViewport
+                return !clipped.isNull && clipped.insetBy(dx: -reach, dy: -4).contains(location)
+            }), let rawViewport = geometry.viewports[hit.key], let order = geometry.orders[hit.key]
+            else { return nil }
+            let viewport = swimlanesViewport.map { rawViewport.intersection($0) } ?? rawViewport
+            let key = hit.key
+            let meta = hit.value
+            if let current = dragging.target, current.targetKey == key,
+               let placeholder = geometry.placeholders[key], placeholder.slot == current.slot,
+               placeholder.frame.contains(location) { return current }
+            guard let slot = order.slot(at: location.y, excluding: dragging.taskID,
+                                        frames: geometry.cellCards[key] ?? [:], viewport: viewport) else { return nil }
+            return DropTarget(laneID: meta.laneID, slot: slot, swimlaneKey: meta.swimlaneKey)
+        }
         guard let lane = model.lanes.first(where: {
             geometry.lanes[$0.id]?.insetBy(dx: -reach, dy: 0).contains(location) ?? false
         }), let viewport = geometry.viewports[lane.id], let order = geometry.orders[lane.id]
         else { return nil }
-        if let current = dragging.target, current.laneID == lane.id,
+        if let current = dragging.target, current.laneID == lane.id, current.swimlaneKey == nil,
            let placeholder = geometry.placeholders[lane.id], placeholder.slot == current.slot,
            placeholder.frame.contains(location) { return current }
         guard let slot = order.slot(at: location.y, excluding: dragging.taskID,
@@ -296,15 +364,17 @@ final class BoardDrag: NSObject {
     private func reset() {
         stopAutoScroll()
         pendingDrop = nil
+        sourceTargetKey = nil
         pointer.task = nil
         pointer.landing = nil
         pointer.isLifted = false
         NSCursor.pop()
     }
 
-    func measuredPlaceholder(_ frame: CGRect, laneID: String, slot: Int, model: AppModel) {
-        geometry.placeholders[laneID] = BoardPlaceholder(slot: slot, frame: frame)
-        if let task = pendingDrop, model.dragging?.target == DropTarget(laneID: laneID, slot: slot) {
+    func measuredPlaceholder(_ frame: CGRect, targetKey: String, slot: Int, model: AppModel) {
+        geometry.placeholders[targetKey] = BoardPlaceholder(slot: slot, frame: frame)
+        if let task = pendingDrop, model.dragging?.target?.targetKey == targetKey,
+           model.dragging?.target?.slot == slot {
             end(task, model: model)
         }
     }
@@ -331,6 +401,8 @@ final class BoardDrag: NSObject {
         pendingCompletion?.finishIfReady()
         pendingCompletion = nil
         scrollBy = nil
+        scrollSwimlanesBy = nil
+        swimlanesViewport = nil
         scrollLaneBy.removeAll()
         if pointer.task != nil {
             model.endDrag()
@@ -365,7 +437,9 @@ final class BoardDrag: NSObject {
         guard velocity.dx != 0 || velocity.dy != 0 else { stopAutoScroll(); return }
         var moved = false
         if velocity.dx != 0 { moved = scrollBy?(velocity.dx * dt) ?? false }
-        if let laneID = laneUnderPointer(), velocity.dy != 0 {
+        if swimlanesViewport != nil, velocity.dy != 0 {
+            moved = (scrollSwimlanesBy?(velocity.dy * dt) ?? false) || moved
+        } else if let laneID = laneUnderPointer(), velocity.dy != 0 {
             moved = (scrollLaneBy[laneID]?(velocity.dy * dt) ?? false) || moved
         }
         if !moved { stopAutoScroll() }
@@ -378,9 +452,14 @@ final class BoardDrag: NSObject {
 
     private func scrollVelocity() -> CGVector {
         let x = Self.edgeSpeed(pointer.location.x, lower: 0, upper: viewportWidth)
-        let y = laneUnderPointer().flatMap { geometry.viewports[$0] }.map {
-            Self.edgeSpeed(pointer.location.y, lower: $0.minY, upper: $0.maxY)
-        } ?? 0
+        let y: CGFloat
+        if let swimlanesViewport {
+            y = Self.edgeSpeed(pointer.location.y, lower: swimlanesViewport.minY, upper: swimlanesViewport.maxY)
+        } else {
+            y = laneUnderPointer().flatMap { geometry.viewports[$0] }.map {
+                Self.edgeSpeed(pointer.location.y, lower: $0.minY, upper: $0.maxY)
+            } ?? 0
+        }
         return CGVector(dx: x, dy: y)
     }
 
@@ -394,10 +473,40 @@ final class BoardDrag: NSObject {
         return max(-1, min(1, depth)) * maxScrollSpeed
     }
 
-    private func otherCards(in lane: Lane, without taskID: String?, model: AppModel) -> [TaskItem] {
-        let ids = geometry.orders[lane.id]?.ids ?? []
+    private func otherCards(inTargetKey targetKey: String, lane: Lane, without taskID: String?, model: AppModel) -> [TaskItem] {
+        let ids = geometry.orders[targetKey]?.ids ?? []
         let byID = Dictionary(uniqueKeysWithValues: model.tasks(in: lane).map { ($0.id, $0) })
         return ids.compactMap { $0 == taskID ? nil : byID[$0] }
+    }
+
+    static func swimlaneChange(from sourceKey: String?, to targetKey: String?) -> BoardSwimlaneChange? {
+        guard let targetKey, sourceKey != targetKey else { return nil }
+        if targetKey == "module:none" { return .module(nil) }
+        if targetKey.hasPrefix("module:") {
+            return .module(String(targetKey.dropFirst("module:".count)))
+        }
+        if targetKey.hasPrefix("priority:") {
+            let suffix = String(targetKey.dropFirst("priority:".count))
+            switch suffix {
+            case "urgent": return .priority(.urgent)
+            case "high": return .priority(.high)
+            case "medium": return .priority(.medium)
+            case "low": return .priority(.low)
+            case "noPriority": return .priority(.noPriority)
+            default: return nil
+            }
+        }
+        if targetKey == "label:none" {
+            let fromID = sourceKey?.hasPrefix("label:") == true && sourceKey != "label:none"
+                ? String(sourceKey!.dropFirst("label:".count)) : nil
+            return .label(from: fromID, to: nil)
+        }
+        if targetKey.hasPrefix("label:") {
+            let fromID = sourceKey?.hasPrefix("label:") == true && sourceKey != "label:none"
+                ? String(sourceKey!.dropFirst("label:".count)) : nil
+            return .label(from: fromID, to: String(targetKey.dropFirst("label:".count)))
+        }
+        return nil
     }
 
 }
