@@ -33,6 +33,15 @@ openboard add WEB "Title" [--notes …] [--status todo] [--priority high] [--typ
               [--due 2026-12-01] [--label Bug] [--label Design] [--module Launch] [--top]
 openboard label-add WEB "Perf" [--color orange]     create a label in a project
 openboard module-add WEB "Checkout" [--description …] create a module in a project
+openboard label-edit WEB Bug [--name …] [--color …] rename or recolor a label
+openboard module-edit WEB Launch [--name …] [--description …]
+openboard project-add "Mobile App" [--key APP] [--icon …] [--color teal]
+openboard project-edit WEB [--name …] [--key …] [--icon …] [--color …] [--notes …]
+openboard lane-add WEB Review --status doing [--index N]
+                                                    a board lane (todo, doing, done); N counts from
+                                                    0 after the backlog
+openboard lane-edit WEB Review [--name …] [--status …] [--index N]
+                                                    tasks in it follow a new status
 openboard edit WEB-12 [--title …] [--notes …] [--append-notes …] [--status doing]
               [--priority …] [--type …] [--due 2026-12-01 | --no-due]
               [--commit-id abc1234 | --no-commit-id]
@@ -100,7 +109,8 @@ Add it to Claude Code with `claude mcp add openboard -- openboard mcp`. Tools: `
 `update_task`, `claim_task`, `release_task`, `archive_task`, `restore_task`, `link_task`, `unlink_task`,
 `get_history`, `restore_change`. They take the same fields as the command, in snake_case (`append_notes`,
 `add_labels`, `include_done`, `archived`, `agent_session`, `blocked`). There is no delete tool: archive instead, which
-the user can undo in the app. Export, import, and connector links (`connect` and the rest) are on the command only;
+the user can undo in the app. Export, import, connector links (`connect` and the rest), and creating or editing
+projects and lanes (and editing labels and modules) are on the command only;
 `get_task` shows an item's `outside_links`.
 
 ## Claiming work

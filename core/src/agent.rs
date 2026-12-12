@@ -380,6 +380,14 @@ pub fn call(store: &Arc<ProjectStore>, tool: &str, args: &Value) -> Result<Value
         // them read-only in `get_task`.
         "connect_task" => connect_task(store, &args),
         "connector_state" => connector_state(store, &args),
+        // Projects, lanes, and edits of labels and modules: for connectors and people, on the
+        // command and in batches; not MCP tools yet.
+        "create_project" => create_project(store, &args),
+        "update_project" => update_project(store, &args),
+        "create_lane" => create_lane(store, &args),
+        "update_lane" => update_lane(store, &args),
+        "update_label" => update_label(store, &args),
+        "update_module" => update_module(store, &args),
         "list_connections" => list_connections(store, &args),
         "set_connection_state" => set_connection_state(store, &args),
         "disconnect_task" => {
@@ -504,14 +512,7 @@ impl Context {
         if let Some(lane) = self.lanes.iter().find(|lane| lane.name.to_lowercase() == wanted) {
             return Ok(lane);
         }
-        let status = match wanted.replace(['-', '_'], " ").as_str() {
-            "backlog" => Some(TaskStatus::Backlog),
-            "todo" | "to do" => Some(TaskStatus::Todo),
-            "doing" | "in progress" | "started" => Some(TaskStatus::Doing),
-            "done" | "complete" | "completed" | "closed" => Some(TaskStatus::Done),
-            _ => None,
-        };
-        status.and_then(|status| self.lanes.iter().find(|lane| lane.status == status)).ok_or_else(|| {
+        status_word(&wanted).and_then(|status| self.lanes.iter().find(|lane| lane.status == status)).ok_or_else(|| {
             let names: Vec<&str> = self.lanes.iter().map(|lane| lane.name.as_str()).collect();
             CoreError::invalid(format!("No lane '{wanted}' in {}. Lanes: {}.", self.project.key, names.join(", ")))
         })
@@ -614,21 +615,202 @@ fn parse_kind(text: &str) -> Result<TaskKind, CoreError> {
 fn list_projects(store: &ProjectStore) -> Result<Value, CoreError> {
     let mut projects = Vec::new();
     for project in store.projects(false)? {
-        let context = Context::load(store, project)?;
-        let tasks = store.tasks(context.project.id.clone())?;
-        let open = tasks.iter().filter(|task| task.status != TaskStatus::Done).count();
-        projects.push(json!({
-            "key": context.project.key,
-            "name": context.project.name,
-            "repository": store.project_repository(context.project.id.clone())?,
-            "open_tasks": open,
-            "done_tasks": tasks.len() - open,
-            "lanes": context.lanes.iter().map(|lane| json!({ "name": lane.name, "status": lane.status.as_str() })).collect::<Vec<_>>(),
-            "labels": context.labels.iter().map(|label| label.name.clone()).collect::<Vec<_>>(),
-            "modules": context.modules.iter().map(|module| module.name.clone()).collect::<Vec<_>>(),
-        }));
+        projects.push(project_json(store, project)?);
     }
     Ok(json!(projects))
+}
+
+fn project_json(store: &ProjectStore, project: Project) -> Result<Value, CoreError> {
+    let context = Context::load(store, project)?;
+    let tasks = store.tasks(context.project.id.clone())?;
+    let open = tasks.iter().filter(|task| task.status != TaskStatus::Done).count();
+    Ok(json!({
+        "key": context.project.key,
+        "name": context.project.name,
+        "icon": context.project.icon,
+        "color": context.project.color,
+        "repository": store.project_repository(context.project.id.clone())?,
+        "open_tasks": open,
+        "done_tasks": tasks.len() - open,
+        "lanes": context.lanes.iter().map(|lane| json!({ "name": lane.name, "status": lane.status.as_str() })).collect::<Vec<_>>(),
+        "labels": context.labels.iter().map(|label| label.name.clone()).collect::<Vec<_>>(),
+        "modules": context.modules.iter().map(|module| module.name.clone()).collect::<Vec<_>>(),
+    }))
+}
+
+/// Runs `write` as one transaction (or inside the batch's), so an edit of several fields saves all
+/// of them or none.
+fn together<T>(store: &ProjectStore, write: impl FnOnce() -> Result<T, CoreError>) -> Result<T, CoreError> {
+    let top = store.connection().is_autocommit();
+    if top {
+        store.connection().execute_batch("BEGIN IMMEDIATE")?;
+    }
+    let result = write();
+    if top {
+        let end = if result.is_ok() { "COMMIT" } else { "ROLLBACK" };
+        if let Err(error) = store.connection().execute_batch(end) {
+            let _ = store.connection().execute_batch("ROLLBACK");
+            return Err(error.into());
+        }
+    }
+    result
+}
+
+/// A board lane's type from a word people use: `todo`, `doing`, `in progress`, `done`.
+fn status_word(word: &str) -> Option<TaskStatus> {
+    match word.trim().to_lowercase().replace(['-', '_'], " ").as_str() {
+        "backlog" => Some(TaskStatus::Backlog),
+        "todo" | "to do" => Some(TaskStatus::Todo),
+        "doing" | "in progress" | "started" => Some(TaskStatus::Doing),
+        "done" | "complete" | "completed" | "closed" => Some(TaskStatus::Done),
+        _ => None,
+    }
+}
+
+fn board_status(word: &str) -> Result<TaskStatus, CoreError> {
+    match status_word(word) {
+        Some(TaskStatus::Backlog) => {
+            Err(CoreError::invalid("A project has one backlog; new lanes are todo, doing, or done."))
+        }
+        Some(status) => Ok(status),
+        None => Err(CoreError::invalid(format!("'{word}' is not a lane type: use todo, doing, or done."))),
+    }
+}
+
+fn project_color(color: Option<String>) -> Result<String, CoreError> {
+    let color = color.unwrap_or_default().trim().to_lowercase();
+    if !color.is_empty() && !crate::model::PROJECT_COLORS.contains(&color.as_str()) {
+        return Err(CoreError::invalid(format!(
+            "Unknown project color '{color}'. Use one of: {}.",
+            crate::model::PROJECT_COLORS.join(", ")
+        )));
+    }
+    Ok(color)
+}
+
+fn create_project(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
+    let draft = crate::model::NewProject {
+        key: args.text("key").unwrap_or_default(),
+        icon: args.text("icon").unwrap_or_default(),
+        color: project_color(args.text("color"))?,
+        ..crate::model::NewProject::named(args.required("name")?)
+    };
+    project_json(store, store.create_project_from(draft)?)
+}
+
+fn update_project(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
+    let saved = project_by_key(store, &args.required("project")?)?;
+    let project = Project {
+        name: args.text("name").unwrap_or_else(|| saved.name.clone()),
+        key: args.text("key").unwrap_or_else(|| saved.key.clone()),
+        icon: args.text("icon").unwrap_or_else(|| saved.icon.clone()),
+        notes: args.text("notes").unwrap_or_else(|| saved.notes.clone()),
+        color: project_color(args.text("color"))?,
+        ..saved
+    };
+    project_json(store, store.update_project(project)?)
+}
+
+/// A lane by its name, for editing it: a status word isn't enough here.
+fn named_lane<'a>(context: &'a Context, name: &str) -> Result<&'a Lane, CoreError> {
+    context.lanes.iter().find(|lane| lane.name.eq_ignore_ascii_case(name.trim())).ok_or_else(|| {
+        let names: Vec<&str> = context.lanes.iter().map(|lane| lane.name.as_str()).collect();
+        CoreError::invalid(format!("No lane '{name}' in {}. Lanes: {}.", context.project.key, names.join(", ")))
+    })
+}
+
+fn free_name<'a>(names: impl Iterator<Item = &'a str>, name: &str, what: &str, key: &str) -> Result<(), CoreError> {
+    let mut names = names;
+    if names.any(|other| other.eq_ignore_ascii_case(name.trim())) {
+        return Err(CoreError::invalid(format!("{what} '{}' already exists in {key}.", name.trim())));
+    }
+    Ok(())
+}
+
+/// The board position, counting from 0 after the backlog.
+fn lane_index(args: &Args) -> Result<Option<u32>, CoreError> {
+    args.text("index")
+        .filter(|text| !text.trim().is_empty())
+        .map(|text| text.trim().parse::<u32>().map_err(|_| CoreError::invalid("--index takes a position, 0 or more.")))
+        .transpose()
+}
+
+fn create_lane(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
+    let context = Context::load(store, project_by_key(store, &args.required("project")?)?)?;
+    let name = args.required("name")?;
+    free_name(context.lanes.iter().map(|lane| lane.name.as_str()), &name, "Lane", &context.project.key)?;
+    let status = board_status(&args.required("status")?)?;
+    let index = lane_index(args)?;
+    together(store, || {
+        let lane = store.create_lane(context.project.id.clone(), name, status)?;
+        if let Some(index) = index {
+            store.move_lane(lane.id, index)?;
+        }
+        Ok(())
+    })?;
+    project_json(store, context.project)
+}
+
+fn update_lane(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
+    let context = Context::load(store, project_by_key(store, &args.required("project")?)?)?;
+    let lane = named_lane(&context, &args.required("lane")?)?.clone();
+    let name = args.text("name").filter(|name| !name.trim().eq_ignore_ascii_case(&lane.name));
+    if let Some(name) = &name {
+        let others = context.lanes.iter().filter(|other| other.id != lane.id).map(|other| other.name.as_str());
+        free_name(others, name, "Lane", &context.project.key)?;
+    }
+    let status =
+        args.text("status").filter(|word| !word.trim().is_empty()).map(|word| board_status(&word)).transpose()?;
+    let index = lane_index(args)?;
+    together(store, || {
+        if let Some(name) = name {
+            store.rename_lane(lane.id.clone(), name)?;
+        }
+        if let Some(status) = status.filter(|status| *status != lane.status) {
+            store.set_lane_status(lane.id.clone(), status)?;
+        }
+        if let Some(index) = index {
+            store.move_lane(lane.id.clone(), index)?;
+        }
+        Ok(())
+    })?;
+    project_json(store, context.project)
+}
+
+fn update_label(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
+    let context = Context::load(store, project_by_key(store, &args.required("project")?)?)?;
+    let wanted = args.required("label")?;
+    let id = context.label_ids(std::slice::from_ref(&wanted))?.remove(0);
+    let label = context.labels.iter().find(|label| label.id == id).cloned().ok_or_else(|| CoreError::not_found(&id))?;
+    let name = args.text("name").unwrap_or_else(|| label.name.clone());
+    let others = context.labels.iter().filter(|other| other.id != label.id).map(|other| other.name.as_str());
+    free_name(others, &name, "Label", &context.project.key)?;
+    let color = match args.text("color").map(|color| color.trim().to_lowercase()).filter(|color| !color.is_empty()) {
+        Some(color) if !LABEL_COLORS.contains(&color.as_str()) => {
+            return Err(CoreError::invalid(format!(
+                "Unknown label color '{color}'. Use one of: {}.",
+                LABEL_COLORS.join(", ")
+            )));
+        }
+        Some(color) => color,
+        None => label.color.clone(),
+    };
+    let saved = store.update_label(TaskLabel { name, color, ..label })?;
+    Ok(json!({ "id": saved.id, "project": context.project.key, "name": saved.name, "color": saved.color }))
+}
+
+fn update_module(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
+    let context = Context::load(store, project_by_key(store, &args.required("project")?)?)?;
+    let id =
+        context.module_id(&args.required("module")?)?.ok_or_else(|| CoreError::invalid("'module' is required."))?;
+    let module =
+        context.modules.iter().find(|module| module.id == id).cloned().ok_or_else(|| CoreError::not_found(&id))?;
+    let name = args.text("name").unwrap_or_else(|| module.name.clone());
+    let others = context.modules.iter().filter(|other| other.id != module.id).map(|other| other.name.as_str());
+    free_name(others, &name, "Module", &context.project.key)?;
+    let description = args.text("description").unwrap_or_else(|| module.description.clone());
+    let saved = store.update_module(Module { name, description, ..module })?;
+    Ok(json!({ "id": saved.id, "project": context.project.key, "name": saved.name, "description": saved.description }))
 }
 
 fn list_tasks(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
@@ -1422,6 +1604,40 @@ pub fn parse_command(args: &[String]) -> Result<Command, CoreError> {
             options.insert("name".into(), json!(positional[1..].join(" ")));
             "create_module"
         }
+        "project-add" => {
+            need(1, "project-add <NAME> [--key WEB] [--icon …] [--color blue]")?;
+            options.insert("name".into(), json!(positional.join(" ")));
+            "create_project"
+        }
+        "project-edit" => {
+            exactly(1, "project-edit <PROJECT> [--name …] [--key …] [--icon …] [--color …] [--notes …]")?;
+            options.insert("project".into(), json!(positional[0]));
+            "update_project"
+        }
+        "lane-add" => {
+            need(2, "lane-add <PROJECT> <NAME> --status todo|doing|done [--index N]")?;
+            options.insert("project".into(), json!(positional[0]));
+            options.insert("name".into(), json!(positional[1..].join(" ")));
+            "create_lane"
+        }
+        "lane-edit" => {
+            exactly(2, "lane-edit <PROJECT> <LANE> [--name …] [--status todo|doing|done] [--index N]")?;
+            options.insert("project".into(), json!(positional[0]));
+            options.insert("lane".into(), json!(positional[1]));
+            "update_lane"
+        }
+        "label-edit" => {
+            exactly(2, "label-edit <PROJECT> <LABEL> [--name …] [--color …]")?;
+            options.insert("project".into(), json!(positional[0]));
+            options.insert("label".into(), json!(positional[1]));
+            "update_label"
+        }
+        "module-edit" => {
+            exactly(2, "module-edit <PROJECT> <MODULE> [--name …] [--description …]")?;
+            options.insert("project".into(), json!(positional[0]));
+            options.insert("module".into(), json!(positional[1]));
+            "update_module"
+        }
         "edit" => {
             need(1, "edit <ID> [--title …] [--notes …] [--append-notes …] [--status …] [--priority …] [--label …] …")?;
             options.insert("id".into(), json!(positional[0]));
@@ -1747,6 +1963,109 @@ mod tests {
         assert!(all.iter().any(|line| line["actor"] == "github"));
         assert!(!others.is_empty() && others.iter().all(|line| line["actor"] != "github"), "{others:#?}");
         assert!(others.len() < all.len());
+    }
+
+    #[test]
+    fn projects_lanes_labels_and_modules_are_made_and_edited_from_the_command() {
+        let store = store();
+        let made =
+            run(&store, "create_project", json!({ "name": "Mobile App", "key": "app", "color": "Teal" })).unwrap();
+        assert_eq!((&made["key"], &made["color"]), (&json!("APP"), &json!("teal")));
+        assert!(run(&store, "create_project", json!({ "name": "Other", "key": "APP" })).is_err());
+        assert!(run(&store, "create_project", json!({ "name": "Other", "color": "plaid" })).is_err());
+        let auto = run(&store, "create_project", json!({ "name": "Side Quest" })).unwrap();
+        assert!(!auto["key"].as_str().unwrap().is_empty());
+
+        let edited =
+            run(&store, "update_project", json!({ "project": "APP", "name": "Phone App", "key": "PH" })).unwrap();
+        assert_eq!(
+            (&edited["name"], &edited["key"], &edited["color"]),
+            (&json!("Phone App"), &json!("PH"), &json!("teal"))
+        );
+        assert!(run(&store, "update_project", json!({ "project": "PH", "key": "WEB" })).is_err());
+
+        let lanes = |value: &Value| -> Vec<String> {
+            value["lanes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|lane| format!("{}:{}", lane["name"].as_str().unwrap(), lane["status"].as_str().unwrap()))
+                .collect()
+        };
+        let added =
+            run(&store, "create_lane", json!({ "project": "PH", "name": "Review", "status": "in progress" })).unwrap();
+        assert_eq!(lanes(&added), ["Backlog:backlog", "To Do:todo", "In Progress:doing", "Review:doing", "Done:done"]);
+        let first =
+            run(&store, "create_lane", json!({ "project": "PH", "name": "Inbox", "status": "todo", "index": "0" }))
+                .unwrap();
+        assert_eq!(lanes(&first)[1], "Inbox:todo");
+        for bad in [
+            json!({ "project": "PH", "name": "review", "status": "doing" }),
+            json!({ "project": "PH", "name": "Later", "status": "backlog" }),
+            json!({ "project": "PH", "name": "Later", "status": "someday" }),
+        ] {
+            assert!(run(&store, "create_lane", bad.clone()).is_err(), "{bad}");
+        }
+
+        // A task in the lane follows its new type; name, type, and place change together.
+        run(&store, "create_task", json!({ "project": "PH", "title": "Check", "status": "Review" })).unwrap();
+        let edited = run(
+            &store,
+            "update_lane",
+            json!({ "project": "PH", "lane": "review", "name": "QA", "status": "done", "index": 9 }),
+        )
+        .unwrap();
+        assert_eq!(lanes(&edited).last().unwrap(), "QA:done");
+        let moved = run(&store, "get_task", json!({ "id": "PH-1" })).unwrap();
+        assert_eq!((&moved["lane"], &moved["status"]), (&json!("QA"), &json!("done")));
+        assert!(run(&store, "update_lane", json!({ "project": "PH", "lane": "doing" })).is_err(), "edits name a lane");
+        // A refused part leaves the rest unsaved.
+        assert!(
+            run(
+                &store,
+                "update_lane",
+                json!({ "project": "PH", "lane": "QA", "name": "Shipped", "status": "backlog" })
+            )
+            .is_err()
+        );
+        assert!(
+            lanes(&run(&store, "update_lane", json!({ "project": "PH", "lane": "QA" })).unwrap())
+                .contains(&"QA:done".to_string())
+        );
+
+        let label = run(
+            &store,
+            "update_label",
+            json!({ "project": "WEB", "label": "bug", "name": "Defect", "color": "orange" }),
+        )
+        .unwrap();
+        assert_eq!((&label["name"], &label["color"]), (&json!("Defect"), &json!("orange")));
+        assert!(run(&store, "update_label", json!({ "project": "WEB", "label": "Defect", "name": "design" })).is_err());
+        assert!(run(&store, "update_label", json!({ "project": "WEB", "label": "Defect", "color": "plaid" })).is_err());
+        let module =
+            run(&store, "update_module", json!({ "project": "WEB", "module": "launch", "description": "v1" })).unwrap();
+        assert_eq!((&module["name"], &module["description"]), (&json!("Launch"), &json!("v1")));
+        assert!(run(&store, "update_module", json!({ "project": "WEB", "module": "Nope" })).is_err());
+
+        for tool in ["create_project", "update_project", "create_lane", "update_lane", "update_label", "update_module"]
+        {
+            assert!(!TOOLS.iter().any(|listed| listed.name == tool), "{tool} is for the command only");
+        }
+        let Command::Tool(tool, args) =
+            parse_command(&argv("lane-add|WEB|Code|Review|--status|doing|--index|2")).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(
+            (tool, args),
+            ("create_lane", json!({ "project": "WEB", "name": "Code Review", "status": "doing", "index": "2" }))
+        );
+        let Command::Tool(tool, args) = parse_command(&argv("project-add|Mobile|App|--key|APP")).unwrap() else {
+            panic!()
+        };
+        assert_eq!((tool, args), ("create_project", json!({ "name": "Mobile App", "key": "APP" })));
+        assert!(parse_command(&argv("lane-edit|WEB")).is_err());
+        assert!(parse_command(&argv("label-edit|WEB|Bug|extra")).is_err());
     }
 
     #[test]
