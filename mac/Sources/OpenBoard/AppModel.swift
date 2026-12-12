@@ -25,6 +25,7 @@ enum ProjectTab: String, CaseIterable, Identifiable {
 struct DraggedTask: Equatable {
     let taskID: String
     let height: CGFloat
+    var sourceTargetKey: String? = nil
     var sourceSwimlaneKey: String? = nil
     var target: DropTarget?
     /// Released: the lifted card is gliding home and the real card waits, unseen, in its final spot.

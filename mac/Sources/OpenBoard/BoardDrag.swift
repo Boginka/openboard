@@ -349,7 +349,12 @@ final class BoardDrag: NSObject {
         pointer.isLifted = false
         model.selectedTaskID = nil
         withAnimation(Board.motion) {
-            model.dragging = DraggedTask(taskID: task.id, height: frame.height, sourceSwimlaneKey: sourceSwimlaneKey)
+            model.dragging = DraggedTask(
+                taskID: task.id,
+                height: frame.height,
+                sourceTargetKey: sourceTargetKey,
+                sourceSwimlaneKey: sourceSwimlaneKey
+            )
         }
         Task { [pointer] in
             withAnimation(.smooth(duration: 0.16)) { pointer.isLifted = true }
@@ -394,7 +399,8 @@ final class BoardDrag: NSObject {
             if let current = dragging.target, current.targetKey == key,
                let placeholder = geometry.placeholders[key], placeholder.slot == current.slot,
                placeholder.frame.contains(location) { return current }
-            guard let slot = order.slot(at: location.y, excluding: dragging.taskID,
+            guard let slot = order.slot(at: location.y,
+                                        excluding: dragging.sourceTargetKey == key ? dragging.taskID : nil,
                                         frames: geometry.cellCards[key] ?? [:], viewport: viewport) else { return nil }
             return DropTarget(laneID: meta.laneID, slot: slot, swimlaneKey: meta.swimlaneKey)
         }
