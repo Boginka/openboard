@@ -2461,6 +2461,44 @@ mod tests {
     }
 
     #[test]
+    fn project_settings_save_goes_into_the_change_feed_whole_or_not_at_all() {
+        let store = store();
+        let web = store.create_project("Website".into()).unwrap();
+        let web = store.update_project(Project { key: "WEB".into(), ..web }).unwrap();
+        let book = store.create_project("Book".into()).unwrap();
+        store.update_project(Project { key: "BOOK".into(), ..book }).unwrap();
+        let bug = store.create_label(web.id.clone(), "Bug".into(), "red".into()).unwrap();
+        let last =
+            |store: &ProjectStore| store.changes_since(0, 100_000).unwrap().last().unwrap()["seq"].as_i64().unwrap();
+        let before = last(&store);
+
+        // A refused save leaves the feed as it was.
+        let renamed = TaskLabel { name: "Defect".into(), ..bug.clone() };
+        let clash = Project { key: "BOOK".into(), ..web.clone() };
+        assert!(
+            store.save_project_settings(clash, vec![renamed.clone()], "Design".into(), "pink".into(), None).is_err()
+        );
+        assert_eq!(last(&store), before);
+
+        let renamed_project = Project { name: "Site".into(), ..web.clone() };
+        store.save_project_settings(renamed_project, vec![renamed], "Design".into(), "pink".into(), None).unwrap();
+        let lines = store.changes_since(before, 1000).unwrap();
+        let has = |entity: &str, op: &str, field: &str, new: &str| {
+            lines.iter().any(|line| {
+                line["entity"] == entity
+                    && line["op"] == op
+                    && (field.is_empty() || line["field"] == field)
+                    && (line["new"] == new || line["new"]["name"] == new)
+            })
+        };
+        assert!(has("project", "set", "name", "Site"), "{lines:#?}");
+        assert!(has("label", "set", "name", "Defect"), "{lines:#?}");
+        assert!(has("label", "create", "", "Design"), "{lines:#?}");
+        // The linked repository is this Mac's own and never syncs.
+        assert!(!lines.iter().any(|line| line.to_string().contains("repository")));
+    }
+
+    #[test]
     fn project_settings_save_whole_or_not_at_all() {
         let store = store();
         let web = store.create_project("Website".into()).unwrap();
