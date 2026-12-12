@@ -5,6 +5,7 @@ pub mod cli;
 mod clock;
 mod db;
 mod error;
+mod feed;
 pub mod ffi;
 mod git;
 mod model;

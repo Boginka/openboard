@@ -1053,6 +1053,11 @@ pub enum Command {
     Help,
     Mcp,
     Tool(&'static str, Value),
+    /// The change feed as JSON lines, from after `since`; `follow` keeps printing new ones.
+    Changes {
+        since: i64,
+        follow: bool,
+    },
     /// Delete needs `--yes`; without it the command explains instead.
     Refused(String),
 }
@@ -1076,7 +1081,7 @@ pub fn parse_command(args: &[String]) -> Result<Command, CoreError> {
         if let Some(name) = arg.strip_prefix("--") {
             let key = name.replace('-', "_");
             match key.as_str() {
-                "all" | "top" | "yes" | "archived" | "force" | "blocked" | "replace" => {
+                "all" | "top" | "yes" | "archived" | "force" | "blocked" | "replace" | "follow" => {
                     options.insert(key, json!(true));
                 }
                 "no_due" => {
@@ -1236,6 +1241,26 @@ pub fn parse_command(args: &[String]) -> Result<Command, CoreError> {
             }
             options.insert("id".into(), json!(positional[0]));
             "delete_task"
+        }
+        "changes" => {
+            exactly(0, "changes [--since SEQ] [--follow]")?;
+            let since = match options.get("since").and_then(Value::as_str) {
+                Some(text) => text
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|seq| *seq >= 0)
+                    .ok_or_else(|| CoreError::invalid("--since takes a change number (`seq`), 0 or more."))?,
+                None => 0,
+            };
+            let follow = options.remove("follow").is_some();
+            options.remove("since");
+            if let Some(other) = options.keys().next() {
+                return Err(CoreError::invalid(format!(
+                    "Unexpected --{}. Usage: openboard changes [--since SEQ] [--follow]",
+                    other.replace('_', "-")
+                )));
+            }
+            return Ok(Command::Changes { since, follow });
         }
         "export" => {
             if let Some(extra) = positional.get(1) {
@@ -1666,6 +1691,15 @@ mod tests {
             Command::Tool("import_data", json!({ "file": "backup.json", "replace": true }))
         );
         assert!(parse_command(&argv("import")).is_err());
+        assert_eq!(parse_command(&argv("changes")).unwrap(), Command::Changes { since: 0, follow: false });
+        assert_eq!(
+            parse_command(&argv("changes|--since|42|--follow")).unwrap(),
+            Command::Changes { since: 42, follow: true }
+        );
+        assert!(parse_command(&argv("changes|--since|-1")).is_err());
+        assert!(parse_command(&argv("changes|--since|x")).is_err());
+        assert!(parse_command(&argv("changes|--all")).is_err());
+        assert!(parse_command(&argv("changes|extra")).is_err());
         assert!(parse_command(&argv("add|WEB")).is_err());
         assert!(parse_command(&argv("edit|WEB-1|--title")).is_err());
         assert!(parse_command(&argv("frobnicate")).is_err());

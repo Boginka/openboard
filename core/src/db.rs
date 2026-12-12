@@ -4,6 +4,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::clock::Clock;
 use crate::error::CoreError;
+use crate::feed::{self, Target};
 use crate::model::{
     AgentSession, Cycle, DEFAULT_PROJECT_ICON, ItemLink, Lane, LinkKind, Module, PROJECT_COLORS, Pin, PinKind, Project,
     TaskChange, TaskItem, TaskLabel, TaskStatus, suggested_key,
@@ -27,6 +28,7 @@ const MIGRATIONS: &[Migration] = &[
     add_history_actor,
     add_item_links,
     add_device_and_clock,
+    feed::create_table,
 ];
 
 pub(crate) const DEFAULT_LANES: [(&str, TaskStatus); 4] = [
@@ -67,7 +69,7 @@ pub(crate) fn prepare(conn: &Connection) -> Result<(), CoreError> {
         }
         let Some(migrate) = MIGRATIONS.get(applied) else {
             transaction.commit()?;
-            return Ok(());
+            return feed::prepare_session(conn);
         };
         migrate(&transaction)?;
         transaction.pragma_update(None, "user_version", applied as i64 + 1)?;
@@ -617,7 +619,7 @@ pub(crate) fn pin_for_item(conn: &Connection, kind: PinKind, item_id: &str) -> R
     Ok(conn.query_row(&sql, [item_id], pin_from_row).optional()?)
 }
 
-pub(crate) fn upsert_pin(conn: &Connection, pin: &Pin) -> Result<(), CoreError> {
+fn write_pin(conn: &Connection, pin: &Pin) -> Result<(), CoreError> {
     let id = |kind: PinKind| (pin.kind == kind).then_some(pin.item_id.as_str());
     conn.prepare_cached(
         "INSERT INTO pin (id, project_id, task_id, cycle_id, module_id, sort_order) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -637,11 +639,13 @@ pub(crate) fn upsert_pin(conn: &Connection, pin: &Pin) -> Result<(), CoreError> 
 }
 
 pub(crate) fn delete_pin_for_item(conn: &Connection, kind: PinKind, item_id: &str) -> Result<usize, CoreError> {
-    let column = pin_column(kind);
-    Ok(conn.execute(&format!("DELETE FROM pin WHERE {column} = ?1"), [item_id])?)
+    match pin_for_item(conn, kind, item_id)? {
+        Some(pin) => delete_row(conn, "pin", &pin.id),
+        None => Ok(0),
+    }
 }
 
-pub(crate) fn set_pin_order(conn: &Connection, ordered_ids: &[String]) -> Result<(), CoreError> {
+fn write_pin_order(conn: &Connection, ordered_ids: &[String]) -> Result<(), CoreError> {
     let mut statement = conn.prepare_cached("UPDATE pin SET sort_order = ?2 WHERE id = ?1")?;
     for (order, id) in ordered_ids.iter().enumerate() {
         statement.execute(params![id, order as i64])?;
@@ -785,7 +789,7 @@ pub(crate) fn cycle(conn: &Connection, id: &str) -> Result<Cycle, CoreError> {
     conn.query_row(&sql, [id], cycle_from_row).optional()?.ok_or_else(|| CoreError::not_found(id))
 }
 
-pub(crate) fn upsert_cycle(conn: &Connection, cycle: &Cycle) -> Result<(), CoreError> {
+fn write_cycle(conn: &Connection, cycle: &Cycle) -> Result<(), CoreError> {
     conn.prepare_cached(
         "INSERT INTO cycle (id, project_id, name, start_date, end_date, sort_order) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
          ON CONFLICT (id) DO UPDATE SET
@@ -817,7 +821,7 @@ pub(crate) fn module(conn: &Connection, id: &str) -> Result<Module, CoreError> {
     conn.query_row(&sql, [id], module_from_row).optional()?.ok_or_else(|| CoreError::not_found(id))
 }
 
-pub(crate) fn upsert_module(conn: &Connection, module: &Module) -> Result<(), CoreError> {
+fn write_module(conn: &Connection, module: &Module) -> Result<(), CoreError> {
     conn.prepare_cached(
         "INSERT INTO module (id, project_id, name, description, sort_order) VALUES (?1, ?2, ?3, ?4, ?5)
          ON CONFLICT (id) DO UPDATE SET
@@ -853,7 +857,7 @@ pub(crate) fn next_project_order(conn: &Connection) -> Result<i64, CoreError> {
     Ok(conn.query_row("SELECT COALESCE(MAX(sort_order), 0) + 1 FROM project", [], |row| row.get(0))?)
 }
 
-pub(crate) fn upsert_project(conn: &Connection, project: &Project) -> Result<(), CoreError> {
+fn write_project(conn: &Connection, project: &Project) -> Result<(), CoreError> {
     conn.prepare_cached(
         "INSERT INTO project (id, name, notes, archived, sort_order, created_at, key, icon, color,
                               theme_colors, theme_mode, theme_intensity, theme_grain)
@@ -948,7 +952,7 @@ pub(crate) fn label(conn: &Connection, id: &str) -> Result<TaskLabel, CoreError>
     conn.query_row(&sql, [id], label_from_row).optional()?.ok_or_else(|| CoreError::not_found(id))
 }
 
-pub(crate) fn upsert_label(conn: &Connection, label: &TaskLabel) -> Result<(), CoreError> {
+fn write_label(conn: &Connection, label: &TaskLabel) -> Result<(), CoreError> {
     conn.prepare_cached(
         "INSERT INTO label (id, project_id, name, color, sort_order) VALUES (?1, ?2, ?3, ?4, ?5)
          ON CONFLICT (id) DO UPDATE SET
@@ -967,7 +971,7 @@ pub(crate) fn next_label_order(conn: &Connection, project_id: &str) -> Result<i6
     )?)
 }
 
-pub(crate) fn set_task_labels(conn: &Connection, task_id: &str, label_ids: &[String]) -> Result<(), CoreError> {
+fn write_task_labels(conn: &Connection, task_id: &str, label_ids: &[String]) -> Result<(), CoreError> {
     conn.execute("DELETE FROM task_label WHERE task_id = ?1", [task_id])?;
     let mut statement = conn.prepare_cached("INSERT OR IGNORE INTO task_label (task_id, label_id) VALUES (?1, ?2)")?;
     for label_id in label_ids {
@@ -1021,7 +1025,7 @@ pub(crate) fn first_lane_with_status(
     Ok(conn.query_row(&sql, params![project_id, status], lane_from_row).optional()?)
 }
 
-pub(crate) fn upsert_lane(conn: &Connection, lane: &Lane) -> Result<(), CoreError> {
+fn write_lane(conn: &Connection, lane: &Lane) -> Result<(), CoreError> {
     conn.prepare_cached(
         "INSERT INTO lane (id, project_id, name, status, sort_order) VALUES (?1, ?2, ?3, ?4, ?5)
          ON CONFLICT (id) DO UPDATE SET
@@ -1032,7 +1036,7 @@ pub(crate) fn upsert_lane(conn: &Connection, lane: &Lane) -> Result<(), CoreErro
     Ok(())
 }
 
-pub(crate) fn set_project_order(conn: &Connection, ordered_ids: &[String]) -> Result<(), CoreError> {
+fn write_project_order(conn: &Connection, ordered_ids: &[String]) -> Result<(), CoreError> {
     let mut statement = conn.prepare_cached("UPDATE project SET sort_order = ?2 WHERE id = ?1")?;
     for (order, id) in ordered_ids.iter().enumerate() {
         statement.execute(params![id, order as i64])?;
@@ -1040,7 +1044,7 @@ pub(crate) fn set_project_order(conn: &Connection, ordered_ids: &[String]) -> Re
     Ok(())
 }
 
-pub(crate) fn set_lane_order(conn: &Connection, ordered_ids: &[String]) -> Result<(), CoreError> {
+fn write_lane_order(conn: &Connection, ordered_ids: &[String]) -> Result<(), CoreError> {
     let mut statement = conn.prepare_cached("UPDATE lane SET sort_order = ?2 WHERE id = ?1")?;
     for (order, id) in ordered_ids.iter().enumerate() {
         statement.execute(params![id, order as i64])?;
@@ -1073,7 +1077,7 @@ pub(crate) fn task_ids_in_lane(conn: &Connection, lane_id: &str) -> Result<Vec<S
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-pub(crate) fn set_task_order(conn: &Connection, ordered_ids: &[String]) -> Result<(), CoreError> {
+fn write_task_order(conn: &Connection, ordered_ids: &[String]) -> Result<(), CoreError> {
     let mut statement = conn.prepare_cached("UPDATE task SET sort_order = ?2 WHERE id = ?1")?;
     for (order, id) in ordered_ids.iter().enumerate() {
         statement.execute(params![id, order as i64 + 1])?;
@@ -1093,7 +1097,7 @@ pub(crate) fn task(conn: &Connection, id: &str) -> Result<TaskItem, CoreError> {
     conn.query_row(&sql, [id], task_from_row).optional()?.ok_or_else(|| CoreError::not_found(id))
 }
 
-pub(crate) fn upsert_task(conn: &Connection, task: &TaskItem) -> Result<(), CoreError> {
+fn write_task(conn: &Connection, task: &TaskItem) -> Result<(), CoreError> {
     conn.prepare_cached(
         "INSERT INTO task (id, project_id, lane_id, title, notes, status, priority, due_date, sort_order,
                            created_at, completed_at, number, kind, cycle_id, module_id, archived_at,
@@ -1153,4 +1157,192 @@ pub(crate) fn create_version_one_schema(conn: &Connection) -> Result<(), CoreErr
     create_projects_and_tasks(conn)?;
     conn.pragma_update(None, "user_version", 1)?;
     Ok(())
+}
+
+// MARK: Writes that the change feed records
+
+/// Runs `write` in a write transaction: the caller's, or one of its own that takes the lock first.
+/// A write and its feed rows land together, and two connections never hand out the same clock.
+pub(crate) fn in_write<T>(conn: &Connection, write: impl FnOnce() -> Result<T, CoreError>) -> Result<T, CoreError> {
+    if !conn.is_autocommit() {
+        return write();
+    }
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    match write() {
+        Ok(value) => {
+            conn.execute_batch("COMMIT")?;
+            Ok(value)
+        }
+        Err(error) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(error)
+        }
+    }
+}
+
+fn pin(conn: &Connection, id: &str) -> Result<Option<Pin>, CoreError> {
+    let sql = format!("SELECT {PIN_COLUMNS} FROM pin WHERE id = ?1");
+    Ok(conn.query_row(&sql, [id], pin_from_row).optional()?)
+}
+
+fn ids(conn: &Connection, sql: &str, key: &str) -> Result<Vec<String>, CoreError> {
+    let mut statement = conn.prepare_cached(sql)?;
+    let rows = statement.query_map([key], |row| row.get(0))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+pub(crate) fn upsert_project(conn: &Connection, project: &Project) -> Result<(), CoreError> {
+    in_write(conn, || {
+        let before = crate::db::project(conn, &project.id).ok();
+        write_project(conn, project)?;
+        let after = crate::db::project(conn, &project.id)?;
+        let target = Target { entity: "project", id: &project.id, project_id: &project.id };
+        feed::record_row(conn, &target, before.as_ref(), &after, &["sort_order"])
+    })
+}
+
+pub(crate) fn upsert_lane(conn: &Connection, lane: &Lane) -> Result<(), CoreError> {
+    in_write(conn, || {
+        let before = crate::db::lane(conn, &lane.id).ok();
+        write_lane(conn, lane)?;
+        let after = crate::db::lane(conn, &lane.id)?;
+        let target = Target { entity: "lane", id: &lane.id, project_id: &lane.project_id };
+        feed::record_row(conn, &target, before.as_ref(), &after, &["sort_order"])
+    })
+}
+
+pub(crate) fn upsert_label(conn: &Connection, label: &TaskLabel) -> Result<(), CoreError> {
+    in_write(conn, || {
+        let before = crate::db::label(conn, &label.id).ok();
+        write_label(conn, label)?;
+        let after = crate::db::label(conn, &label.id)?;
+        let target = Target { entity: "label", id: &label.id, project_id: &label.project_id };
+        feed::record_row(conn, &target, before.as_ref(), &after, &[])
+    })
+}
+
+pub(crate) fn upsert_cycle(conn: &Connection, cycle: &Cycle) -> Result<(), CoreError> {
+    in_write(conn, || {
+        let before = crate::db::cycle(conn, &cycle.id).ok();
+        write_cycle(conn, cycle)?;
+        let after = crate::db::cycle(conn, &cycle.id)?;
+        let target = Target { entity: "cycle", id: &cycle.id, project_id: &cycle.project_id };
+        feed::record_row(conn, &target, before.as_ref(), &after, &[])
+    })
+}
+
+pub(crate) fn upsert_module(conn: &Connection, module: &Module) -> Result<(), CoreError> {
+    in_write(conn, || {
+        let before = crate::db::module(conn, &module.id).ok();
+        write_module(conn, module)?;
+        let after = crate::db::module(conn, &module.id)?;
+        let target = Target { entity: "module", id: &module.id, project_id: &module.project_id };
+        feed::record_row(conn, &target, before.as_ref(), &after, &[])
+    })
+}
+
+pub(crate) fn upsert_task(conn: &Connection, task: &TaskItem) -> Result<(), CoreError> {
+    in_write(conn, || {
+        let before = crate::db::task(conn, &task.id).ok();
+        write_task(conn, task)?;
+        let after = crate::db::task(conn, &task.id)?;
+        let target = Target { entity: "task", id: &task.id, project_id: &task.project_id };
+        feed::record_row(conn, &target, before.as_ref(), &after, &["sort_order", "label_ids"])
+    })
+}
+
+pub(crate) fn upsert_pin(conn: &Connection, pin: &Pin) -> Result<(), CoreError> {
+    in_write(conn, || {
+        let before = crate::db::pin(conn, &pin.id)?;
+        write_pin(conn, pin)?;
+        let after = crate::db::pin(conn, &pin.id)?.ok_or_else(|| CoreError::not_found(&pin.id))?;
+        let target = Target { entity: "pin", id: &pin.id, project_id: &pin.project_id };
+        feed::record_row(conn, &target, before.as_ref(), &after, &["sort_order"])
+    })
+}
+
+pub(crate) fn set_task_labels(conn: &Connection, task_id: &str, label_ids: &[String]) -> Result<(), CoreError> {
+    in_write(conn, || {
+        let before = ids(conn, "SELECT label_id FROM task_label WHERE task_id = ?1", task_id)?;
+        write_task_labels(conn, task_id, label_ids)?;
+        let after = ids(conn, "SELECT label_id FROM task_label WHERE task_id = ?1", task_id)?;
+        let project_id = crate::db::task(conn, task_id)?.project_id;
+        let target = Target { entity: "task", id: task_id, project_id: &project_id };
+        feed::record_labels(conn, &target, before, after)
+    })
+}
+
+pub(crate) fn set_project_order(conn: &Connection, ordered_ids: &[String]) -> Result<(), CoreError> {
+    in_write(conn, || {
+        let before = ids(conn, "SELECT id FROM project WHERE ?1 = ?1 ORDER BY sort_order, created_at", "")?;
+        write_project_order(conn, ordered_ids)?;
+        let after = ids(conn, "SELECT id FROM project WHERE ?1 = ?1 ORDER BY sort_order, created_at", "")?;
+        feed::record_order(
+            conn,
+            &Target { entity: "project", id: "", project_id: "" },
+            "projects",
+            &before,
+            &after,
+            false,
+        )
+    })
+}
+
+pub(crate) fn set_lane_order(conn: &Connection, ordered_ids: &[String]) -> Result<(), CoreError> {
+    let Some(first) = ordered_ids.first() else { return Ok(()) };
+    in_write(conn, || {
+        let project_id = crate::db::lane(conn, first)?.project_id;
+        let sql = "SELECT id FROM lane WHERE project_id = ?1 ORDER BY sort_order";
+        let before = ids(conn, sql, &project_id)?;
+        write_lane_order(conn, ordered_ids)?;
+        let after = ids(conn, sql, &project_id)?;
+        let target = Target { entity: "project", id: &project_id, project_id: &project_id };
+        feed::record_order(conn, &target, "lanes", &before, &after, false)
+    })
+}
+
+pub(crate) fn set_task_order(conn: &Connection, ordered_ids: &[String]) -> Result<(), CoreError> {
+    let Some(first) = ordered_ids.first() else { return Ok(()) };
+    in_write(conn, || {
+        let task = crate::db::task(conn, first)?;
+        let before = task_ids_in_lane(conn, &task.lane_id)?;
+        write_task_order(conn, ordered_ids)?;
+        let after = task_ids_in_lane(conn, &task.lane_id)?;
+        let target = Target { entity: "lane", id: &task.lane_id, project_id: &task.project_id };
+        feed::record_order(conn, &target, "tasks", &before, &after, true)
+    })
+}
+
+pub(crate) fn set_pin_order(conn: &Connection, ordered_ids: &[String]) -> Result<(), CoreError> {
+    let Some(first) = ordered_ids.first() else { return Ok(()) };
+    in_write(conn, || {
+        let Some(project_id) = crate::db::pin(conn, first)?.map(|pin| pin.project_id) else {
+            return write_pin_order(conn, ordered_ids);
+        };
+        let sql = "SELECT id FROM pin WHERE project_id = ?1 ORDER BY sort_order, id";
+        let before = ids(conn, sql, &project_id)?;
+        write_pin_order(conn, ordered_ids)?;
+        let after = ids(conn, sql, &project_id)?;
+        let target = Target { entity: "project", id: &project_id, project_id: &project_id };
+        feed::record_order(conn, &target, "pins", &before, &after, false)
+    })
+}
+
+/// Deletes one row of `entity` (`project`, `lane`, `label`, `cycle`, `module`, `task`, `pin`), which
+/// is also its table, and records it. Returns how many rows went (0 or 1). What the database removes
+/// with it (a project's lanes and tasks, a task's labels) goes the same way on every device.
+pub(crate) fn delete_row(conn: &Connection, entity: &str, id: &str) -> Result<usize, CoreError> {
+    let column = if entity == "project" { "id" } else { "project_id" };
+    let table = match entity {
+        "project" | "lane" | "label" | "cycle" | "module" | "task" | "pin" => entity,
+        _ => return Err(CoreError::invalid(format!("Unknown kind of item '{entity}'."))),
+    };
+    in_write(conn, || {
+        let sql = format!("SELECT {column} FROM {table} WHERE id = ?1");
+        let Some(project_id) = conn.query_row(&sql, [id], |row| row.get::<_, String>(0)).optional()? else {
+            return Ok(0);
+        };
+        feed::record_delete(conn, &Target { entity, id, project_id: &project_id })?;
+        Ok(conn.execute(&format!("DELETE FROM {table} WHERE id = ?1"), [id])?)
+    })
 }

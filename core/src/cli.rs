@@ -51,7 +51,46 @@ pub fn run(mut args: Vec<String>) -> i32 {
                 Err(error) => fail(&error.to_string()),
             }
         }
+        Command::Changes { since, follow } => print_changes(&store, since, follow),
         Command::Help | Command::Refused(_) => 0,
+    }
+}
+
+/// `openboard changes`: the change feed as JSON lines, in batches. With `follow` it waits for other
+/// connections' writes (the same `PRAGMA data_version` check the app makes once a second) and goes
+/// on until its output is closed.
+fn print_changes(store: &std::sync::Arc<ProjectStore>, mut since: i64, follow: bool) -> i32 {
+    const BATCH: u32 = 500;
+    let mut stdout = std::io::stdout();
+    let mut version = store.data_version().unwrap_or_default();
+    loop {
+        let lines = match store.changes_since(since, BATCH) {
+            Ok(lines) => lines,
+            Err(error) => return fail(&error.to_string()),
+        };
+        for line in &lines {
+            since = line["seq"].as_i64().unwrap_or(since);
+            if writeln!(stdout, "{line}").is_err() {
+                return 0;
+            }
+        }
+        if stdout.flush().is_err() {
+            return 0;
+        }
+        if lines.len() as u32 == BATCH {
+            continue;
+        }
+        if !follow {
+            return 0;
+        }
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let now = store.data_version().unwrap_or_default();
+            if now != version {
+                version = now;
+                break;
+            }
+        }
     }
 }
 

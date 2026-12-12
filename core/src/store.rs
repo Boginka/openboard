@@ -180,7 +180,7 @@ impl ProjectStore {
     }
 
     pub fn delete_label(&self, id: String) -> Result<(), CoreError> {
-        let deleted = self.connection().execute("DELETE FROM label WHERE id = ?1", [&id])?;
+        let deleted = db::delete_row(&self.connection(), "label", &id)?;
         if deleted == 0 {
             return Err(CoreError::not_found(&id));
         }
@@ -223,7 +223,7 @@ impl ProjectStore {
     }
 
     pub fn delete_project(&self, id: String) -> Result<(), CoreError> {
-        let deleted = self.connection().execute("DELETE FROM project WHERE id = ?1", [&id])?;
+        let deleted = db::delete_row(&self.connection(), "project", &id)?;
         if deleted == 0 {
             return Err(CoreError::not_found(&id));
         }
@@ -338,7 +338,7 @@ impl ProjectStore {
             end_claim_if_finished(&transaction, &moved, &actor)?;
         }
         db::set_task_order(&transaction, &order)?;
-        transaction.execute("DELETE FROM lane WHERE id = ?1", [&lane.id])?;
+        db::delete_row(&transaction, "lane", &lane.id)?;
         transaction.commit()?;
         Ok(())
     }
@@ -515,7 +515,7 @@ impl ProjectStore {
 
     /// Deletes the cycle; its tasks stay and leave the cycle.
     pub fn delete_cycle(&self, id: String) -> Result<(), CoreError> {
-        let deleted = self.connection().execute("DELETE FROM cycle WHERE id = ?1", [&id])?;
+        let deleted = db::delete_row(&self.connection(), "cycle", &id)?;
         if deleted == 0 {
             return Err(CoreError::not_found(&id));
         }
@@ -555,7 +555,7 @@ impl ProjectStore {
 
     /// Deletes the module; its tasks stay and leave the module.
     pub fn delete_module(&self, id: String) -> Result<(), CoreError> {
-        let deleted = self.connection().execute("DELETE FROM module WHERE id = ?1", [&id])?;
+        let deleted = db::delete_row(&self.connection(), "module", &id)?;
         if deleted == 0 {
             return Err(CoreError::not_found(&id));
         }
@@ -591,7 +591,7 @@ impl ProjectStore {
     }
 
     pub fn delete_task(&self, id: String) -> Result<(), CoreError> {
-        let deleted = self.connection().execute("DELETE FROM task WHERE id = ?1", [&id])?;
+        let deleted = db::delete_row(&self.connection(), "task", &id)?;
         if deleted == 0 {
             return Err(CoreError::not_found(&id));
         }
@@ -928,6 +928,11 @@ impl ProjectStore {
 }
 
 impl ProjectStore {
+    /// Change feed rows after `since`, oldest first, at most `limit`, as change lines.
+    pub(crate) fn changes_since(&self, since: i64, limit: u32) -> Result<Vec<serde_json::Value>, CoreError> {
+        crate::feed::since(&self.connection(), since, limit)
+    }
+
     pub(crate) fn update_task_fields(&self, task: TaskItem, update_commit: bool) -> Result<TaskItem, CoreError> {
         let mut handle = self.connection();
         let transaction = handle.transaction()?;
@@ -938,7 +943,10 @@ impl ProjectStore {
     }
 
     pub fn set_actor(&self, actor: impl Into<String>) {
-        *self.actor.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = actor.into().trim().to_string();
+        let actor = actor.into().trim().to_string();
+        // The change feed reads it from the connection; a failure here only leaves the feed's actor blank.
+        let _ = crate::feed::set_actor(&self.connection(), &actor);
+        *self.actor.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = actor;
     }
 
     fn current_actor(&self) -> String {
@@ -1310,6 +1318,7 @@ fn updated_label(connection: &Connection, label: TaskLabel) -> Result<TaskLabel,
 mod tests {
     use super::*;
     use crate::model::ThemeMode;
+    use serde_json::json;
 
     fn store() -> Arc<ProjectStore> {
         ProjectStore::open(IN_MEMORY.into()).unwrap()
@@ -2594,5 +2603,122 @@ mod tests {
         assert!(stamps(&other).iter().all(|(device, clock)| device.is_empty() && clock.is_empty()));
         drop(reopened);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_change_feed_records_every_kind_of_write_with_raw_values() {
+        let store = store();
+        store.set_actor("cli");
+        let device = db::device_id(&store.connection()).unwrap();
+        let project = store.create_project("Web".into()).unwrap();
+        let todo = lane(&store, &project, TaskStatus::Todo);
+        let doing = lane(&store, &project, TaskStatus::Doing);
+        let bug = store.create_label(project.id.clone(), "Bug".into(), "red".into()).unwrap();
+        let mut task = store.create_task(todo.id.clone(), "Ship".into(), false).unwrap();
+        task.priority = Priority::High;
+        let task = store.update_task(task).unwrap();
+        store.set_task_labels(task.id.clone(), vec![bug.id.clone()]).unwrap();
+        store.move_task(task.id.clone(), doing.id.clone(), 0).unwrap();
+        store.claim_task(task.id.clone(), "claude".into(), None, false).unwrap();
+        store.archive_task(task.id.clone()).unwrap();
+        store.restore_task(task.id.clone()).unwrap();
+        store.pin_item(PinKind::Task, task.id.clone()).unwrap();
+        store.unpin_item(PinKind::Task, task.id.clone()).unwrap();
+        store.delete_task(task.id.clone()).unwrap();
+
+        let lines = store.changes_since(0, 1000).unwrap();
+        let find = |entity: &str, op: &str, field: Option<&str>| {
+            lines
+                .iter()
+                .find(|line| {
+                    line["entity"] == entity && line["op"] == op && field.is_none_or(|field| line["field"] == field)
+                })
+                .unwrap_or_else(|| panic!("no {entity} {op} {field:?} in {lines:#?}"))
+        };
+        assert_eq!(find("project", "create", None)["new"]["name"], "Web");
+        assert_eq!(find("lane", "create", None)["project_id"], project.id.as_str());
+        assert_eq!(find("label", "create", None)["new"]["name"], "Bug");
+        let created = find("task", "create", None);
+        assert_eq!(created["new"]["title"], "Ship");
+        assert!(created["new"].get("agent").is_none() && created["new"].get("label_ids").is_none());
+        assert_eq!(find("task", "set", Some("priority"))["new"], "high");
+        assert_eq!(find("task", "set", Some("label_ids"))["new"], json!([bug.id]));
+        let moved = find("task", "set", Some("lane_id"));
+        assert_eq!((&moved["old"], &moved["new"]), (&json!(todo.id), &json!(doing.id)));
+        assert_eq!(find("task", "set", Some("status"))["new"], "doing");
+        // The lane it moved into says where it went.
+        let into = |line: &&serde_json::Value| line["op"] == "order" && line["entity_id"] == doing.id.as_str();
+        assert_eq!(lines.iter().find(into).unwrap()["new"], json!([task.id]));
+        find("task", "archive", None);
+        find("task", "restore", None);
+        find("pin", "create", None);
+        find("pin", "delete", None);
+        assert_eq!(find("task", "delete", None)["entity_id"], task.id.as_str());
+
+        // Claims stay on this device; every line is this device's, in clock order.
+        assert!(!lines.iter().any(|line| line.to_string().contains("claude")), "{lines:#?}");
+        assert!(lines.iter().all(|line| line["device"] == device.as_str() && line["actor"] == "cli"));
+        assert!(lines.iter().all(|line| line["id"] == format!("{device}:{}", line["seq"]).as_str()));
+        let clocks: Vec<&str> = lines.iter().map(|line| line["clock"].as_str().unwrap()).collect();
+        assert!(clocks.windows(2).all(|pair| pair[0] < pair[1]));
+        let seqs: Vec<i64> = lines.iter().map(|line| line["seq"].as_i64().unwrap()).collect();
+        assert_eq!(store.changes_since(seqs[2], 1000).unwrap().len(), lines.len() - 3);
+        assert_eq!(store.changes_since(0, 2).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn the_change_feed_records_order_renames_and_deletes() {
+        let store = store();
+        let first = store.create_project("First".into()).unwrap();
+        let second = store.create_project("Second".into()).unwrap();
+        let start = store.changes_since(0, 1000).unwrap().len() as i64;
+        let seq_at =
+            |store: &ProjectStore| store.changes_since(0, 10_000).unwrap().last().unwrap()["seq"].as_i64().unwrap();
+        let since = seq_at(&store);
+        assert!(since >= start);
+
+        store.move_project(second.id.clone(), 0).unwrap();
+        store.rename_project(first.id.clone(), "Renamed".into()).unwrap();
+        store.set_project_archived(first.id.clone(), true).unwrap();
+        let lanes = store.lanes(second.id.clone()).unwrap();
+        store.move_lane(lanes.last().unwrap().id.clone(), 1).unwrap();
+        store.rename_lane(lanes[1].id.clone(), "Next".into()).unwrap();
+        let lines = store.changes_since(since, 1000).unwrap();
+        let ops: Vec<(String, String, String)> = lines
+            .iter()
+            .map(|line| {
+                let text = |key: &str| line[key].as_str().unwrap_or_default().to_string();
+                (text("entity"), text("op"), text("field"))
+            })
+            .collect();
+        let has = |entity: &str, op: &str, field: &str| ops.contains(&(entity.into(), op.into(), field.into()));
+        assert!(has("project", "order", "projects"), "{ops:?}");
+        assert!(has("project", "set", "name"), "{ops:?}");
+        assert!(has("project", "archive", ""), "{ops:?}");
+        assert!(has("project", "order", "lanes"), "{ops:?}");
+        assert!(has("lane", "set", "name"), "{ops:?}");
+        // Moving a project records one order line, not a line per project.
+        assert_eq!(ops.iter().filter(|(_, op, _)| op == "order").count(), 2, "{ops:?}");
+        let order = lines.iter().find(|line| line["field"] == "projects").unwrap();
+        assert_eq!(order["new"][0], second.id.as_str());
+
+        // A replace import records a delete for what the file doesn't have.
+        let mut file: serde_json::Value = serde_json::from_str(&store.export_json().unwrap()).unwrap();
+        let keep = |items: &mut serde_json::Value, key: &str| {
+            items.as_array_mut().unwrap().retain(|item| item[key] == second.id.as_str());
+        };
+        keep(&mut file["projects"], "id");
+        for kind in ["lanes", "labels", "cycles", "modules", "tasks", "pins"] {
+            keep(&mut file[kind], "project_id");
+        }
+        let before = seq_at(&store);
+        store.import_json(file.to_string(), ImportMode::Replace).unwrap();
+        let deletes: Vec<serde_json::Value> =
+            store.changes_since(before, 1000).unwrap().into_iter().filter(|line| line["op"] == "delete").collect();
+        assert_eq!(deletes.len(), 1, "{deletes:#?}");
+        assert_eq!(
+            (deletes[0]["entity"].as_str(), deletes[0]["entity_id"].as_str()),
+            (Some("project"), Some(first.id.as_str()))
+        );
     }
 }

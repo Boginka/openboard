@@ -53,6 +53,9 @@ openboard export [FILE] [--project WEB]             all data, or one project, as
                                                     (printed when there is no FILE)
 openboard import FILE [--replace --yes]             add an export file's items (same ids are
                                                     overwritten); --replace deletes everything first
+openboard changes [--since SEQ] [--follow]          every change after SEQ, one JSON line each
+                                                    (--follow keeps printing new ones), for sync
+                                                    and connectors
 openboard mcp                                       run as an MCP server on stdin and stdout
 ```
 

@@ -101,6 +101,38 @@ fn export_projects(connection: &Connection, only: Option<&str>) -> Result<String
     serde_json::to_string_pretty(&file).map_err(|error| CoreError::Storage { message: error.to_string() })
 }
 
+/// Before a replace empties the store: everything the file doesn't have is deleted, so the change feed
+/// says so. A project's deletion covers its lanes, labels, cycles, modules, tasks, and pins.
+fn record_replaced(connection: &Connection, file: &ExportFile) -> Result<(), CoreError> {
+    let kept: HashSet<&str> = file
+        .projects
+        .iter()
+        .map(|item| item.id.as_str())
+        .chain(file.lanes.iter().map(|item| item.id.as_str()))
+        .chain(file.labels.iter().map(|item| item.id.as_str()))
+        .chain(file.cycles.iter().map(|item| item.id.as_str()))
+        .chain(file.modules.iter().map(|item| item.id.as_str()))
+        .chain(file.tasks.iter().map(|item| item.id.as_str()))
+        .chain(file.pins.iter().map(|item| item.id.as_str()))
+        .collect();
+    let kept_projects: HashSet<&str> = file.projects.iter().map(|project| project.id.as_str()).collect();
+    for entity in ["project", "pin", "task", "label", "cycle", "module", "lane"] {
+        let column = if entity == "project" { "id" } else { "project_id" };
+        let rows: Vec<(String, String)> = connection
+            .prepare(&format!("SELECT id, {column} FROM {entity}"))?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        for (id, project_id) in rows {
+            // Rows of a project that goes are covered by the project's own delete.
+            if kept.contains(id.as_str()) || (entity != "project" && !kept_projects.contains(project_id.as_str())) {
+                continue;
+            }
+            db::delete_row(connection, entity, &id)?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn import(connection: &mut Connection, json: &str, mode: ImportMode) -> Result<ImportSummary, CoreError> {
     let file: ExportFile = serde_json::from_str(json)
         .map_err(|error| CoreError::import(format!("This is not an OpenBoard export file ({error}).")))?;
@@ -108,6 +140,7 @@ pub(crate) fn import(connection: &mut Connection, json: &str, mode: ImportMode) 
 
     let transaction = connection.transaction()?;
     if mode == ImportMode::Replace {
+        record_replaced(&transaction, &file)?;
         transaction.execute_batch(
             "DELETE FROM item_link; DELETE FROM task_change; DELETE FROM pin; DELETE FROM task; DELETE FROM label; \
              DELETE FROM cycle; DELETE FROM module; DELETE FROM lane; DELETE FROM project;",
