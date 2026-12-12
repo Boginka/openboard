@@ -99,6 +99,8 @@ openboard connector enable|disable ID [--project P] turn it, or its work for a p
 openboard connector every ID 10m|default            run a scheduled connector less often
 openboard connector run ID [--check | --options NAME | --action ID [--input PATH]]
 openboard connector log ID | remove ID --yes
+openboard connector serve                           run turned-on connectors by their mode until stopped
+                                                    (when the app isn't open; one of the two at a time)
 openboard mcp                                       run as an MCP server on stdin and stdout
 ```
 

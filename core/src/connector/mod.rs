@@ -11,6 +11,7 @@ pub mod command;
 pub mod guard;
 pub mod manifest;
 pub mod runner;
+pub mod scheduler;
 pub mod secrets;
 
 use std::collections::BTreeMap;

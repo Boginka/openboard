@@ -217,8 +217,39 @@ pub fn run(store: &Arc<ProjectStore>, store_path: &str, args: &[String]) -> Resu
                 .map_err(|_| CoreError::invalid("--bytes takes a number."))?;
             Ok(Value::String(connectors.log(words.word(1, "connector")?, bytes)?))
         }
-        "serve" => Err(CoreError::invalid("`openboard connector serve` comes with the scheduler.")),
+        "serve" => {
+            words.only(&[])?;
+            serve(store, store_path, connectors)
+        }
         other => Err(CoreError::invalid(format!("Unknown connector command '{other}'. Usage: {USAGE}"))),
+    }
+}
+
+/// Runs the turned-on connectors by their mode until the process is stopped, printing what happens
+/// as JSON lines: for a computer without the app, or a server.
+fn serve(store: &Arc<ProjectStore>, store_path: &str, connectors: Connectors) -> Result<Value, CoreError> {
+    use super::scheduler::{Event, Scheduler, Timing};
+    let print = |value: Value| println!("{value}");
+    let scheduler = Scheduler::start(
+        connectors.root().to_path_buf(),
+        Arc::clone(store),
+        store_path.to_string(),
+        helper_path(),
+        Timing::default(),
+        move |event| match event {
+            Event::Started { id } => print(json!({ "connector": id, "event": "started" })),
+            Event::Line { id, line } => print(json!({ "connector": id, "event": "line", "line": line })),
+            Event::Ended { id, outcome: Ok(outcome) } => print(json!({ "connector": id, "event": "ended",
+                "exit_code": outcome.exit_code, "status": outcome.status, "error": outcome.error })),
+            Event::Ended { id, outcome: Err(error) } => {
+                print(json!({ "connector": id, "event": "ended", "error": error }))
+            }
+        },
+    )?;
+    eprintln!("Running connectors from {}. Stop with Ctrl-C.", connectors.root().display());
+    loop {
+        std::thread::sleep(Duration::from_secs(3600));
+        scheduler.poke();
     }
 }
 

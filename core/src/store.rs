@@ -1124,6 +1124,11 @@ impl ProjectStore {
 }
 
 impl ProjectStore {
+    /// The newest change feed number, 0 when there is none.
+    pub(crate) fn latest_change(&self) -> Result<i64, CoreError> {
+        Ok(self.connection().query_row("SELECT coalesce(max(seq), 0) FROM change_feed", [], |row| row.get(0))?)
+    }
+
     /// Change feed rows after `since`, oldest first, at most `limit`, as change lines.
     #[cfg(test)]
     pub(crate) fn changes_since(&self, since: i64, limit: u32) -> Result<Vec<serde_json::Value>, CoreError> {
