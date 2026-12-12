@@ -78,6 +78,13 @@ final class AppModel {
     let store: ProjectStore
     let storePath: String
     let defaults: UserDefaults
+    /// Installed connectors: their settings, and the scheduler that runs them while the app is open.
+    let connectorHub: ConnectorHub
+    private(set) var connectors: [ConnectorInfo] = []
+    /// False when `openboard connector serve` runs the connectors, so the app only shows them.
+    private(set) var runsConnectors = false
+    @ObservationIgnored private var seenConnectorGeneration: UInt64 = 0
+    @ObservationIgnored private var signalSources: [any DispatchSourceSignal] = []
 
     private(set) var projects: [Project] = []
     /// Lanes of the selected project, backlog first.
@@ -207,6 +214,7 @@ final class AppModel {
         self.store = store
         self.storePath = storePath
         self.defaults = defaults
+        connectorHub = ConnectorHub(store: store, storePath: storePath)
         projects = attempt { try store.projects(includeArchived: false) } ?? []
         lastSpaceID = defaults.string(forKey: SettingKey.lastProjectID)
         if defaults.choice(SettingKey.launchPage, default: LaunchPage.lastProject) == .lastProject,
@@ -215,7 +223,39 @@ final class AppModel {
             destination = .project(lastProject)
         }
         reload()
+        reloadConnectors()
+        runsConnectors = connectorHub.start()
+        // Connectors are programs of their own: stop them with the app, `always` ones included.
+        let hub = connectorHub
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification, object: nil, queue: nil
+        ) { _ in hub.stop() }
+        // `kill`, logout, or Ctrl-C end the app without that notice: stop them on those signals too.
+        for number in [SIGTERM, SIGINT, SIGHUP] {
+            signal(number, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
+            source.setEventHandler {
+                hub.stop()
+                exit(0)
+            }
+            source.resume()
+            signalSources.append(source)
+        }
         watchOutsideChanges()
+    }
+
+    /// Reads the connectors again: their settings, last runs, and what is running now.
+    func reloadConnectors() {
+        seenConnectorGeneration = connectorHub.generation()
+        connectors = attempt { try connectorHub.list() } ?? connectors
+        SettingEntry.connectorEntries = connectors.flatMap { connector in
+            [SettingEntry(id: SettingEntry.connectorID(connector.id, ""), pane: .connectors, title: connector.name,
+                          keywords: "connector sync integration " + connector.id)]
+                + connector.settings.map { field in
+                    SettingEntry(id: SettingEntry.connectorID(connector.id, field.key), pane: .connectors,
+                                 title: field.label, section: connector.name, keywords: connector.id + " " + field.key)
+                }
+        }
     }
 
     @ObservationIgnored private var seenDataVersion: Int64 = 0
@@ -229,6 +269,7 @@ final class AppModel {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(1))
                 guard let self else { return }
+                if self.connectorHub.generation() != self.seenConnectorGeneration { self.reloadConnectors() }
                 // Do not wait on the store mutex while a drop is animating/persisting.
                 guard self.dragging == nil, self.renamingTaskID == nil, self.projectDraft == nil else { continue }
                 guard let version = try? self.store.dataVersion(), version != self.seenDataVersion else { continue }

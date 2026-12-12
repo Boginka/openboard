@@ -73,6 +73,13 @@ struct AppCommands: Commands {
             }
             .keyboardShortcut("e", modifiers: [.command, .shift])
             .disabled(model == nil)
+            Divider()
+            Button("Run All Connectors") { model?.runAllConnectors() }
+                .keyboardShortcut("r", modifiers: [.command, .option])
+                .disabled(model?.runsConnectors != true || model?.connectors.isEmpty != false)
+            Button("Show Connectors") { model?.showConnectors() }
+                .keyboardShortcut("k", modifiers: [.command, .shift])
+                .disabled(model == nil)
         }
 
         CommandGroup(replacing: .sidebar) {

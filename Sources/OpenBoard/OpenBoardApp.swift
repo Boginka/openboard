@@ -96,6 +96,8 @@ enum Launch {
     static func start() -> Launch {
         let environment = ProcessInfo.processInfo.environment
         let path = testStore ?? defaultStorePath()
+        // Test runs keep connector secrets in a file beside their store, never in the Keychain.
+        if testStore != nil { setenv("OPENBOARD_SECRETS", "file", 1) }
         // Data kept under the app's previous name (OpenAgile) comes along the first time.
         if testStore == nil { _ = adoptPreviousData(storePath: path) }
         do {

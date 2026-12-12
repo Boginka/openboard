@@ -170,6 +170,11 @@ struct TaskDetailView: View {
                                      completedAt: task.completedAt, onSubmit: saveText)
                 }
 
+                let links = model.outsideLinks(of: task)
+                if !links.isEmpty {
+                    GlassGroup { OutsideLinkChips(links: links).padding(12) }
+                }
+
                 GlassGroup {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
@@ -357,7 +362,7 @@ struct TaskHistoryView: View {
             } else {
                 LazyVStack(spacing: 8) {
                     ForEach(Array(changes.enumerated()), id: \.offset) { _, change in
-                        GlassGroup { ChangeRow(change: change) }
+                        GlassGroup { ChangeRow(model: model, change: change) }
                     }
                 }
                 .padding(.horizontal, 12)
@@ -369,7 +374,9 @@ struct TaskHistoryView: View {
 }
 
 private struct ChangeRow: View {
+    let model: AppModel
     let change: TaskChange
+    @ViewState private var isHovered = false
 
     private var symbol: String {
         switch change.field {
@@ -386,6 +393,8 @@ private struct ChangeRow: View {
         case "archived": "archivebox"
         case "restored": "arrow.uturn.backward"
         case "agent": "sparkles"
+        case "deleted": "trash"
+        case "links": "link"
         default: "pencil"
         }
     }
@@ -403,6 +412,16 @@ private struct ChangeRow: View {
                 Text(title)
                     .font(.subheadline.weight(.semibold))
                 Spacer()
+                if change.seq > 0 && change.field != "created" && (isHovered || change.field == "deleted") {
+                    Button {
+                        model.restore(change)
+                    } label: {
+                        Image(systemName: "arrow.uturn.backward")
+                    }
+                    .glassButton(circle: true)
+                    .controlSize(.mini)
+                    .help(change.field == "deleted" ? "Bring this work item back" : "Set back the value this change replaced")
+                }
                 Text(TaskDetailView.timestamp(change.at))
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -425,9 +444,29 @@ private struct ChangeRow: View {
                 }
                 .font(.callout)
             }
+            if let source {
+                Text(source)
+                    .font(.caption)
+                    .foregroundStyle(change.outcome == "refused" ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
+            }
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
+        .onHover { isHovered = $0 }
+    }
+
+    /// Who made the change, and what became of one that came from elsewhere.
+    private var source: String? {
+        let who = change.actor.isEmpty ? nil : change.actor
+        let outcome: String? = switch change.outcome {
+        case "applied": "synced"
+        case "older": "not applied: a newer edit won"
+        case "refused": "refused"
+        case "renumbered": "renumbered"
+        default: nil
+        }
+        let parts = [who, outcome].compactMap(\.self)
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     private func value(_ text: String, isOld: Bool) -> some View {
@@ -550,5 +589,49 @@ struct PropertyRow<Control: View>: View {
         .overlay(alignment: .bottom) {
             if !isLast { Divider().padding(.leading, 38) }
         }
+    }
+}
+
+/// Where a connector tied this work item to an outside one: a chip per link, the same for every
+/// connector, opening the outside item when it has an address.
+private struct OutsideLinkChips: View {
+    let links: [OutsideLink]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Linked")
+                .font(.subheadline.weight(.semibold))
+            FlowLayout(spacing: 6) {
+                ForEach(links, id: \.id) { link in
+                    Button {
+                        if let url = URL(string: link.url), !link.url.isEmpty { NSWorkspace.shared.open(url) }
+                    } label: {
+                        Label {
+                            Text("\(link.connector) \(link.outsideId)")
+                                .lineLimit(1)
+                        } icon: {
+                            Image(systemName: link.url.isEmpty ? "link" : "arrow.up.right.square")
+                        }
+                    }
+                    .glassButton()
+                    .controlSize(.small)
+                    .disabled(link.url.isEmpty)
+                    .help(link.url.isEmpty ? "Tied by \(link.connector)" : link.url)
+                    .contextMenu {
+                        Button("Copy \(link.outsideId)") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(link.outsideId, forType: .string)
+                        }
+                        if !link.url.isEmpty {
+                            Button("Copy Link") {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(link.url, forType: .string)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

@@ -7,6 +7,7 @@
 //! chose, per device, never synced or exported), `status.json` (the last run), and `log.txt`.
 //! Secrets are never in it (see `secrets.rs`).
 
+pub mod app;
 pub mod command;
 pub mod guard;
 pub mod manifest;

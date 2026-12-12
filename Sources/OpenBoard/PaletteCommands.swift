@@ -38,7 +38,13 @@ struct PaletteCommand: Identifiable {
                 id: "frame", title: model.showsPageFrame ? "Hide Page Frame" : "Show Page Frame",
                 symbol: "rectangle.inset.filled", shortcut: "⌥⌘F", keywords: "toggle border window"
             ) { $0.showsPageFrame.toggle() },
+            PaletteCommand(id: "connectors", title: "Show Connectors", symbol: "puzzlepiece.extension", shortcut: "⇧⌘K",
+                           keywords: "sync integration settings") { $0.showConnectors() },
         ]
+        if model.runsConnectors, !model.connectors.isEmpty {
+            commands.append(PaletteCommand(id: "run-connectors", title: "Run All Connectors", symbol: "arrow.triangle.2.circlepath",
+                                           shortcut: "⌥⌘R", keywords: "sync now") { $0.runAllConnectors() })
+        }
 
         if let project = model.spaceProject {
             let name = project.name

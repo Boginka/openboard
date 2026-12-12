@@ -6,7 +6,7 @@ import OpenBoardCore
 /// With `APP_SNAPSHOT=<folder>`, photographs every page in light and dark mode, then quits.
 enum SnapshotRunner {
     /// Checks that found a problem. A run with any exits with status 1, so `tools/snap.sh` fails.
-    private static var failures = 0
+    static var failures = 0
     static func runIfRequested(model: AppModel) async {
         guard let folder = ProcessInfo.processInfo.environment["APP_SNAPSHOT"] else { return }
         guard let store = ProcessInfo.processInfo.environment["APP_STORE"], Launch.isTemporary(store) else {
@@ -108,6 +108,7 @@ enum SnapshotRunner {
         await checkOpenInSheet(model: model, window: window, output: output)
         await checkSavedLongNotes(model: model, window: window)
 
+        await setUpConnectors(model: model, window: window, output: output)
         if let project = model.projects.first {
             model.destination = .project(project.id)
             model.projectTab = .workItems
@@ -637,7 +638,7 @@ enum SnapshotRunner {
         settings.setContentSize(size)
     }
 
-    private static func views<View: NSView>(in root: NSView?, of type: View.Type) -> [View] {
+    static func views<View: NSView>(in root: NSView?, of type: View.Type) -> [View] {
         guard let root else { return [] }
         return ((root as? View).map { [$0] } ?? []) + root.subviews.flatMap { views(in: $0, of: type) }
     }
@@ -1295,7 +1296,7 @@ enum SnapshotRunner {
         guard down > 1, up >= 0, up < down, model.dragging == nil else { exit(1) }
     }
 
-    private static let modes: [(String, NSAppearance.Name)] = [("light", .aqua), ("dark", .darkAqua)]
+    static let modes: [(String, NSAppearance.Name)] = [("light", .aqua), ("dark", .darkAqua)]
 
     private struct SnapshotPage {
         let name: String
@@ -1428,7 +1429,7 @@ enum SnapshotRunner {
         model.tasks.first { $0.status == .doing } ?? model.tasks.first
     }
 
-    private static func capture(_ window: NSWindow, to url: URL) {
+    static func capture(_ window: NSWindow, to url: URL) {
         guard let view = window.contentView?.superview ?? window.contentView,
               let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds)
         else { return }
@@ -1454,7 +1455,7 @@ enum SnapshotRunner {
         log("WINDOW \(step): close button center x \(Int(frame.midX)) y \(Int(height - frame.midY)) from the top left, hidden \(close.isHidden), toolbar \(window.toolbar != nil) style \(window.toolbarStyle.rawValue) restorable \(window.isRestorable)")
     }
 
-    private static func log(_ line: String) {
+    static func log(_ line: String) {
         FileHandle.standardError.write(Data((line + "\n").utf8))
     }
 }

@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 use crate::error::CoreError;
 
+#[derive(Debug, Clone)]
 pub enum Secrets {
     System { fallback: PathBuf },
     File(PathBuf),
