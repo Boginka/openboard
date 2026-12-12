@@ -17,7 +17,8 @@ use crate::db;
 use crate::error::CoreError;
 use crate::feed;
 use crate::model::{
-    Cycle, ItemLink, Lane, Module, Pin, PinKind, Priority, Project, TaskItem, TaskKind, TaskLabel, TaskStatus,
+    Cycle, ItemLink, Lane, Module, OutsideLink, Pin, PinKind, Priority, Project, TaskItem, TaskKind, TaskLabel,
+    TaskStatus, normalize_agent,
 };
 
 /// One change line, read from JSON.
@@ -64,7 +65,9 @@ impl Line {
             Some(clock) if clock.device == line.device => {}
             _ => return Err(format!("'{}' is not a clock of device {}.", line.clock, line.device)),
         }
-        if !["project", "lane", "label", "cycle", "module", "task", "pin", "link"].contains(&line.entity.as_str()) {
+        if !["project", "lane", "label", "cycle", "module", "task", "pin", "link", "outside"]
+            .contains(&line.entity.as_str())
+        {
             return Err(format!("Unknown kind of item '{}'.", line.entity));
         }
         if !["create", "set", "archive", "restore", "delete", "order"].contains(&line.op.as_str()) {
@@ -231,6 +234,7 @@ fn table(entity: &str) -> Result<&'static str, CoreError> {
         "task" => "task",
         "pin" => "pin",
         "link" => "item_link",
+        "outside" => "outside_link",
         other => return Err(CoreError::invalid(format!("Unknown kind of item '{other}'."))),
     })
 }
@@ -259,6 +263,20 @@ pub(crate) fn with_field<T: Serialize + DeserializeOwned>(
     }
     map.insert(field.into(), value.clone());
     from_value(Value::Object(map), what)
+}
+
+/// A task has one link per connector, and an outside item belongs to one task.
+pub(crate) fn check_outside(conn: &Connection, link: &OutsideLink) -> Result<(), CoreError> {
+    let same_item = db::outside_link_by(conn, &link.connector, Some(&link.outside_id), None)?
+        .filter(|other| other.outside_id == link.outside_id && other.id != link.id);
+    if same_item.is_some() {
+        return Err(CoreError::invalid(format!("Another item has that {} link already.", link.connector)));
+    }
+    let same_task = db::outside_links(conn, Some(&link.task_id), Some(&link.connector))?;
+    if same_task.iter().any(|other| other.id != link.id) {
+        return Err(CoreError::invalid(format!("This item has a {} link already.", link.connector)));
+    }
+    Ok(())
 }
 
 fn required_name(name: &str, what: &str) -> Result<(), CoreError> {
@@ -322,6 +340,13 @@ fn create(conn: &Connection, line: &Line, summary: &mut Summary) -> Result<(), C
             let link: ItemLink = from_value(Value::Object(row), "link")?;
             crate::store::check_new_link(conn, &link)?;
             db::write_item_link(conn, &link)?;
+        }
+        "outside" => {
+            let link: OutsideLink = from_value(Value::Object(row), "outside link")?;
+            let link = OutsideLink { connector: normalize_agent(&link.connector)?, ..link };
+            db::task(conn, &link.task_id)?;
+            check_outside(conn, &link)?;
+            db::write_outside_link(conn, &link)?;
         }
         "pin" => {
             let pin: Pin = from_value(Value::Object(row), "pin")?;
@@ -458,6 +483,15 @@ fn set(conn: &Connection, line: &Line, summary: &mut Summary) -> Result<(), Core
         }
         "pin" => return Err(CoreError::invalid("A pin changes only by its order.")),
         "link" => return Err(CoreError::invalid("A link is removed and added, never changed.")),
+        "outside" => {
+            let saved = db::outside_link(conn, &line.entity_id)?;
+            let link: OutsideLink = with_field(&saved, &line.field, &line.new, "outside link")?;
+            if link.task_id != saved.task_id || link.connector != saved.connector {
+                return Err(CoreError::invalid("An outside link stays with its item and connector."));
+            }
+            check_outside(conn, &link)?;
+            db::write_outside_link(conn, &link)?;
+        }
         other => return Err(CoreError::invalid(format!("Unknown kind of item '{other}'."))),
     }
     record(conn, line, "applied", shown, "")
@@ -693,6 +727,7 @@ fn row_map(conn: &Connection, entity: &str, id: &str) -> Result<Map<String, Valu
         "module" => to_map(&db::module(conn, id)?),
         "task" => to_map(&db::task(conn, id)?),
         "link" => to_map(&db::item_link(conn, id)?),
+        "outside" => to_map(&db::outside_link(conn, id)?),
         _ => Map::new(),
     })
 }
@@ -925,6 +960,33 @@ mod tests {
         assert_eq!(archived[0].id, gone.id);
         assert!(history(&b, &gone.id).iter().any(|(field, _, _, reason)| field == "deleted" && !reason.is_empty()));
         assert_eq!(b.tasks(project.id.clone()).unwrap()[0].title, "Still needed");
+    }
+
+    #[test]
+    fn outside_links_and_their_agreed_values_reach_other_devices() {
+        let (a, b) = (store(), store());
+        let project = a.create_project("Web".into()).unwrap();
+        let todo = lane(&a, &project, TaskStatus::Todo).id;
+        let first = a.create_task(todo.clone(), "First".into(), false).unwrap();
+        let second = a.create_task(todo, "Second".into(), false).unwrap();
+        a.connect_task(first.id.clone(), "github".into(), "o/r#1".into(), "https://x/1".into()).unwrap();
+        a.set_outside_state(first.id.clone(), "github".into(), r#"{"title":"First"}"#.into()).unwrap();
+        let summary = sync(&a, &b);
+        assert_eq!(summary.refused, 0, "{summary:?}");
+        assert_eq!(b.outside_links(None, None).unwrap(), a.outside_links(None, None).unwrap());
+
+        // The same outside item tied to another task on each device: the second to arrive is refused.
+        tick();
+        b.connect_task(second.id.clone(), "github".into(), "o/r#2".into(), String::new()).unwrap();
+        a.connect_task(first.id.clone(), "github".into(), "o/r#2".into(), String::new()).unwrap();
+        tick();
+        let summary = sync(&b, &a);
+        assert_eq!(summary.refused, 1, "{summary:?}");
+
+        tick();
+        a.disconnect_task(first.id.clone(), "github".into()).unwrap();
+        sync(&a, &b);
+        assert!(b.outside_links(Some(first.id.clone()), None).unwrap().is_empty());
     }
 
     #[test]

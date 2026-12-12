@@ -163,6 +163,27 @@ impl FromSql for LinkKind {
     }
 }
 
+/// A work item tied to an item outside OpenBoard by a connector: a GitHub issue, a Linear ticket.
+/// A task has at most one per connector, and an outside item belongs to one task. `agreed` is what
+/// both sides last agreed on (a JSON object the connector writes), so a two-way connector can tell
+/// which side changed a field since.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+pub struct OutsideLink {
+    pub id: String,
+    pub task_id: String,
+    /// The connector's name, like `github`: letters, digits, `.`, `-`, `_`.
+    pub connector: String,
+    /// The item's id over there, like `owner/repo#24`.
+    pub outside_id: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub agreed: String,
+    pub created_at: i64,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
 /// A link from a work item to another work item (`blocks`, `relates`) or to an evidence URL/path (`evidence`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
 pub struct ItemLink {

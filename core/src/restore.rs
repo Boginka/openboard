@@ -12,7 +12,9 @@ use crate::apply::{from_value, to_map, with_field};
 use crate::db;
 use crate::error::CoreError;
 use crate::feed::{self, Target};
-use crate::model::{Cycle, ItemLink, Lane, Module, Pin, Priority, Project, TaskItem, TaskKind, TaskLabel, TaskStatus};
+use crate::model::{
+    Cycle, ItemLink, Lane, Module, OutsideLink, Pin, Priority, Project, TaskItem, TaskKind, TaskLabel, TaskStatus,
+};
 use crate::store::ProjectStore;
 
 struct Entry {
@@ -182,6 +184,7 @@ fn to_map_of(store: &ProjectStore, entity: &str, id: &str) -> serde_json::Map<St
         "module" => db::module(&connection, id).map(|row| to_map(&row)),
         "task" => db::task(&connection, id).map(|row| to_map(&row)),
         "link" => db::item_link(&connection, id).map(|row| to_map(&row)),
+        "outside" => db::outside_link(&connection, id).map(|row| to_map(&row)),
         _ => db::pins(&connection, None)
             .map(|pins| pins.into_iter().find(|pin| pin.id == id).map(|pin| to_map(&pin)).unwrap_or_default()),
     }
@@ -225,13 +228,22 @@ fn set_field(store: &ProjectStore, entity: &str, id: &str, field: &str, value: &
     }
 }
 
-/// A lane, label, cycle, module, or pin deleted here, from the copy its History entry kept.
+/// A lane, label, cycle, module, pin, or link deleted here, from the copy its History entry kept.
 fn recreate(store: &ProjectStore, entity: &str, row: Value) -> Result<(), CoreError> {
     if row.is_null() {
         return Err(CoreError::invalid("This entry kept no copy to bring back."));
     }
     let connection = store.connection();
-    let project_id = row["project_id"].as_str().unwrap_or_default().to_string();
+    // A link belongs to its task's project.
+    let task_id = row["task_id"].as_str().or(row["source_item"].as_str());
+    let project_id = match task_id {
+        Some(task_id) => {
+            db::task(&connection, task_id)
+                .map_err(|_| CoreError::invalid("Its work item isn't here any more."))?
+                .project_id
+        }
+        None => row["project_id"].as_str().unwrap_or_default().to_string(),
+    };
     if db::project(&connection, &project_id).is_err() {
         return Err(CoreError::invalid("Its project isn't here any more."));
     }
@@ -255,6 +267,11 @@ fn recreate(store: &ProjectStore, entity: &str, row: Value) -> Result<(), CoreEr
             let link: ItemLink = from_value(row, "link")?;
             crate::store::check_new_link(&connection, &link)?;
             db::upsert_item_link(&connection, &link)
+        }
+        "outside" => {
+            let link: OutsideLink = from_value(row, "outside link")?;
+            drop(connection);
+            store.reconnect(link)
         }
         other => Err(CoreError::invalid(format!("A deleted {other} can't come back."))),
     }
@@ -299,6 +316,13 @@ fn resend_links(connection: &rusqlite::Connection, task_ids: &[&str]) -> Result<
         let project_id = db::task(connection, &link.source_item)?.project_id;
         let target = Target { entity: "link", id: &link.id, project_id: &project_id };
         feed::record_row(connection, &target, None, &link, &[])?;
+    }
+    for id in task_ids {
+        for link in db::outside_links(connection, Some(id), None)? {
+            let project_id = db::task(connection, id)?.project_id;
+            let target = Target { entity: "outside", id: &link.id, project_id: &project_id };
+            feed::record_row(connection, &target, None, &link, &[])?;
+        }
     }
     Ok(())
 }

@@ -12,8 +12,8 @@ use serde_json::{Map, Value, json};
 
 use crate::error::CoreError;
 use crate::model::{
-    AgentSession, ItemLink, Lane, LinkKind, Module, Priority, Project, TaskItem, TaskKind, TaskLabel, TaskStatus,
-    normalize_agent,
+    AgentSession, ItemLink, Lane, LinkKind, Module, OutsideLink, Priority, Project, TaskItem, TaskKind, TaskLabel,
+    TaskStatus, normalize_agent,
 };
 use crate::store::ProjectStore;
 use crate::transfer::ImportMode;
@@ -309,6 +309,17 @@ pub fn call(store: &Arc<ProjectStore>, tool: &str, args: &Value) -> Result<Value
         "link_task" => link_task(store, &args),
         "unlink_task" => unlink_task(store, &args),
         "get_history" => get_history(store, &args),
+        // Connector links are on the command only until connectors get permissions; agents see
+        // them read-only in `get_task`.
+        "connect_task" => connect_task(store, &args),
+        "list_connections" => list_connections(store, &args),
+        "set_connection_state" => set_connection_state(store, &args),
+        "disconnect_task" => {
+            let (context, task) = find_task(store, &args.required("id")?)?;
+            let connector = args.required("connector")?;
+            store.disconnect_task(task.id, connector.clone())?;
+            Ok(json!({ "disconnected": format!("{}-{}", context.project.key, task.number), "connector": connector }))
+        }
         "restore_change" => {
             let change = args.required("change")?;
             store.restore_change(change.clone())?;
@@ -614,6 +625,15 @@ fn get_task(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
     let links = store.item_links(Some(task.id.clone()))?;
     value["links"] =
         json!(links.iter().map(|link| format_link_json(store, &task.id, link)).collect::<Result<Vec<_>, _>>()?);
+    let outside = store.outside_links(Some(task.id.clone()), None)?;
+    if !outside.is_empty() {
+        value["outside_links"] = json!(
+            outside
+                .iter()
+                .map(|link| json!({ "connector": link.connector, "outside_id": link.outside_id, "url": link.url }))
+                .collect::<Vec<_>>()
+        );
+    }
     value["history"] = json!(task_history(store, &task, None)?);
     Ok(value)
 }
@@ -949,14 +969,49 @@ fn format_link_json(store: &ProjectStore, perspective_task_id: &str, link: &Item
 }
 
 fn task_key_by_id(store: &ProjectStore, task_id: &str) -> Result<String, CoreError> {
-    for project in store.projects(true)? {
-        for task in store.tasks(project.id.clone())?.into_iter().chain(store.archived_tasks(project.id)?) {
-            if task.id == task_id {
-                return Ok(format!("{}-{}", project.key, task.number));
-            }
+    let connection = store.connection();
+    let Ok(task) = crate::db::task(&connection, task_id) else { return Ok(task_id.to_string()) };
+    Ok(format!("{}-{}", crate::db::project(&connection, &task.project_id)?.key, task.number))
+}
+
+fn connection_json(store: &ProjectStore, link: &OutsideLink) -> Result<Value, CoreError> {
+    Ok(json!({
+        "id": task_key_by_id(store, &link.task_id)?,
+        "connector": link.connector,
+        "outside_id": link.outside_id,
+        "url": link.url,
+        "agreed": serde_json::from_str::<Value>(&link.agreed).unwrap_or(Value::Null),
+        "updated_at": link.updated_at,
+    }))
+}
+
+fn connect_task(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
+    let (_, task) = find_task(store, &args.required("id")?)?;
+    let url = args.text("url").unwrap_or_default();
+    let link = store.connect_task(task.id, args.required("connector")?, args.required("outside_id")?, url)?;
+    connection_json(store, &link)
+}
+
+fn list_connections(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
+    let connector = args.text("connector").filter(|name| !name.trim().is_empty());
+    let links = match (args.text("outside_id").filter(|id| !id.trim().is_empty()), args.text("id")) {
+        (Some(outside_id), _) => {
+            let connector = connector.ok_or_else(|| CoreError::invalid("'outside_id' needs 'connector'."))?;
+            store.outside_link(connector, outside_id)?.into_iter().collect()
         }
-    }
-    Ok(task_id.to_string())
+        (None, Some(id)) if !id.trim().is_empty() => {
+            store.outside_links(Some(find_task(store, &id)?.1.id), connector)?
+        }
+        (None, _) => store.outside_links(None, connector)?,
+    };
+    Ok(json!(links.iter().map(|link| connection_json(store, link)).collect::<Result<Vec<_>, _>>()?))
+}
+
+fn set_connection_state(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
+    let (_, task) = find_task(store, &args.required("id")?)?;
+    let agreed = args.text("agreed").ok_or_else(|| CoreError::invalid("'agreed' is required (empty clears)."))?;
+    let link = store.set_outside_state(task.id, args.required("connector")?, agreed)?;
+    connection_json(store, &link)
 }
 
 fn link_task(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
@@ -1291,6 +1346,38 @@ pub fn parse_command(args: &[String]) -> Result<Command, CoreError> {
             options.insert("link_id".into(), json!(positional[1]));
             "unlink_task"
         }
+        "connect" => {
+            exactly(3, "connect <ID> <CONNECTOR> <OUTSIDE_ID> [--url URL]")?;
+            options.insert("id".into(), json!(positional[0]));
+            options.insert("connector".into(), json!(positional[1]));
+            options.insert("outside_id".into(), json!(positional[2]));
+            "connect_task"
+        }
+        "connections" => {
+            if positional.len() > 1 {
+                return Err(CoreError::invalid(format!(
+                    "Unexpected '{}'. Usage: openboard connections [<ID>] [--connector NAME] [--outside-id ID]",
+                    positional[1]
+                )));
+            }
+            if let Some(id) = positional.first() {
+                options.insert("id".into(), json!(id));
+            }
+            "list_connections"
+        }
+        "connect-state" => {
+            exactly(3, "connect-state <ID> <CONNECTOR> <JSON OBJECT> (empty clears)")?;
+            options.insert("id".into(), json!(positional[0]));
+            options.insert("connector".into(), json!(positional[1]));
+            options.insert("agreed".into(), json!(positional[2]));
+            "set_connection_state"
+        }
+        "disconnect" => {
+            exactly(2, "disconnect <ID> <CONNECTOR>")?;
+            options.insert("id".into(), json!(positional[0]));
+            options.insert("connector".into(), json!(positional[1]));
+            "disconnect_task"
+        }
         "delete" => {
             exactly(1, "delete <ID> --yes")?;
             if options.remove("yes").is_none() {
@@ -1573,6 +1660,9 @@ mod tests {
         assert_eq!(run(&store, "list_tasks", json!({ "project": "WEB" })).unwrap().as_array().unwrap().len(), 1);
         assert_eq!(run(&store, "delete_task", json!({ "id": "WEB-1" })).unwrap()["deleted"], "WEB-1");
         assert!(!TOOLS.iter().any(|tool| tool.name == "delete_task"));
+        for tool in ["connect_task", "list_connections", "set_connection_state", "disconnect_task"] {
+            assert!(!TOOLS.iter().any(|listed| listed.name == tool), "{tool} is for the command only");
+        }
     }
 
     fn argv(line: &str) -> Vec<String> {

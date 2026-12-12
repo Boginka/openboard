@@ -8,9 +8,9 @@ use serde_json::json;
 use crate::db;
 use crate::error::CoreError;
 use crate::model::{
-    AgentSession, Cycle, ItemLink, Lane, LinkKind, Module, NewProject, PROJECT_COLORS, Pin, PinKind, Priority, Project,
-    TaskChange, TaskItem, TaskKind, TaskLabel, TaskStatus, normalize_agent, normalize_claim_key, normalized_key,
-    normalized_theme_colors, required_text, suggested_key, validate_cycle_dates, validate_date,
+    AgentSession, Cycle, ItemLink, Lane, LinkKind, Module, NewProject, OutsideLink, PROJECT_COLORS, Pin, PinKind,
+    Priority, Project, TaskChange, TaskItem, TaskKind, TaskLabel, TaskStatus, normalize_agent, normalize_claim_key,
+    normalized_key, normalized_theme_colors, required_text, suggested_key, validate_cycle_dates, validate_date,
 };
 use crate::search::{SearchIndex, SearchResults};
 use crate::transfer::{self, ImportMode, ImportSummary};
@@ -926,6 +926,134 @@ impl ProjectStore {
     /// Open (non-done, non-archived) task ids that have an unfinished, unarchived `blocks` source.
     pub fn blocked_task_ids(&self, project_id: Option<String>) -> Result<Vec<String>, CoreError> {
         db::blocked_task_ids(&self.connection(), project_id.as_deref())
+    }
+
+    /// Links to items outside OpenBoard: of one task, of one connector, or all of them.
+    pub fn outside_links(
+        &self,
+        task_id: Option<String>,
+        connector: Option<String>,
+    ) -> Result<Vec<OutsideLink>, CoreError> {
+        let connector = connector.map(|name| normalize_agent(&name)).transpose()?;
+        db::outside_links(&self.connection(), task_id.as_deref(), connector.as_deref())
+    }
+
+    /// The task `connector` tied to `outside_id`, if any: how a connector finds the item it made.
+    pub fn outside_link(&self, connector: String, outside_id: String) -> Result<Option<OutsideLink>, CoreError> {
+        let connector = normalize_agent(&connector)?;
+        let link = db::outside_link_by(&self.connection(), &connector, Some(outside_id.trim()), None)?;
+        Ok(link.filter(|link| link.outside_id == outside_id.trim()))
+    }
+
+    /// Ties a task to an item outside OpenBoard. A task has one link per connector: linking it again
+    /// moves the link to the new outside item. Refused when another task already has that item.
+    pub fn connect_task(
+        &self,
+        task_id: String,
+        connector: String,
+        outside_id: String,
+        url: String,
+    ) -> Result<OutsideLink, CoreError> {
+        let connector = normalize_agent(&connector)?;
+        let outside_id = required_text(&outside_id, "Outside id")?;
+        let actor = self.current_actor();
+        let connection = self.connection();
+        db::in_write(&connection, || {
+            let task = db::task(&connection, &task_id)?;
+            let taken = db::outside_link_by(&connection, &connector, Some(&outside_id), None)?
+                .filter(|link| link.outside_id == outside_id && link.task_id != task.id);
+            if let Some(taken) = taken {
+                let other = db::task(&connection, &taken.task_id)?;
+                return Err(CoreError::invalid(format!(
+                    "{connector} {outside_id} is linked to {} already.",
+                    task_key(&connection, &other)
+                )));
+            }
+            let now = db::now_millis();
+            let saved = db::outside_link_by(&connection, &connector, None, Some(&task.id))?
+                .filter(|link| link.task_id == task.id);
+            let link = match saved.clone() {
+                Some(saved) => {
+                    OutsideLink { outside_id: outside_id.clone(), url: url.trim().into(), updated_at: now, ..saved }
+                }
+                None => OutsideLink {
+                    id: db::new_id(),
+                    task_id: task.id.clone(),
+                    connector: connector.clone(),
+                    outside_id: outside_id.clone(),
+                    url: url.trim().into(),
+                    agreed: String::new(),
+                    created_at: now,
+                    updated_at: now,
+                },
+            };
+            if saved.as_ref() == Some(&link) {
+                return Ok(link);
+            }
+            db::upsert_outside_link(&connection, &link)?;
+            let old = saved.map(|saved| format!("{connector} {}", saved.outside_id)).unwrap_or_default();
+            if old != format!("{connector} {outside_id}") {
+                record(&connection, &task.id, "outside link", &old, &format!("{connector} {outside_id}"), &actor)?;
+            }
+            Ok(link)
+        })
+    }
+
+    /// Brings back a disconnected outside link as it was, with its id, if its task and outside item
+    /// are still free for it.
+    pub(crate) fn reconnect(&self, link: OutsideLink) -> Result<(), CoreError> {
+        let actor = self.current_actor();
+        let connection = self.connection();
+        db::in_write(&connection, || {
+            db::task(&connection, &link.task_id)?;
+            crate::apply::check_outside(&connection, &link)?;
+            let link = OutsideLink { updated_at: db::now_millis(), ..link.clone() };
+            db::upsert_outside_link(&connection, &link)?;
+            let shown = format!("{} {}", link.connector, link.outside_id);
+            record(&connection, &link.task_id, "outside link", "", &shown, &actor)
+        })
+    }
+
+    /// Saves what both sides last agreed on for a task's link of `connector`: a JSON object, or empty.
+    pub fn set_outside_state(
+        &self,
+        task_id: String,
+        connector: String,
+        agreed: String,
+    ) -> Result<OutsideLink, CoreError> {
+        let connector = normalize_agent(&connector)?;
+        let agreed = agreed.trim().to_string();
+        if !agreed.is_empty()
+            && !serde_json::from_str::<serde_json::Value>(&agreed).is_ok_and(|value| value.is_object())
+        {
+            return Err(CoreError::invalid("The agreed values are a JSON object, like {\"title\": \"Fix it\"}."));
+        }
+        let connection = self.connection();
+        db::in_write(&connection, || {
+            let saved = db::outside_link_by(&connection, &connector, None, Some(&task_id))?
+                .filter(|link| link.task_id == task_id)
+                .ok_or_else(|| CoreError::invalid(format!("This item has no {connector} link.")))?;
+            if saved.agreed == agreed {
+                return Ok(saved);
+            }
+            let link = OutsideLink { agreed, updated_at: db::now_millis(), ..saved };
+            db::upsert_outside_link(&connection, &link)?;
+            Ok(link)
+        })
+    }
+
+    /// Unties a task from its item of `connector`. The item over there stays as it is.
+    pub fn disconnect_task(&self, task_id: String, connector: String) -> Result<(), CoreError> {
+        let connector = normalize_agent(&connector)?;
+        let actor = self.current_actor();
+        let connection = self.connection();
+        db::in_write(&connection, || {
+            let link = db::outside_link_by(&connection, &connector, None, Some(&task_id))?
+                .filter(|link| link.task_id == task_id)
+                .ok_or_else(|| CoreError::invalid(format!("This item has no {connector} link.")))?;
+            db::delete_row(&connection, "outside", &link.id)?;
+            record(&connection, &task_id, "outside link", &format!("{connector} {}", link.outside_id), "", &actor)
+        })
     }
 
     /// Changes whenever another connection (the `openboard` command, an agent) commits to the store,
@@ -2635,6 +2763,58 @@ mod tests {
     }
 
     #[test]
+    fn a_task_ties_to_one_outside_item_per_connector_and_it_exports() {
+        let store = store();
+        let project = store.create_project("Website".into()).unwrap();
+        let todo = lane(&store, &project, TaskStatus::Todo);
+        let a = store.create_task(todo.id.clone(), "A".into(), false).unwrap();
+        let b = store.create_task(todo.id.clone(), "B".into(), false).unwrap();
+        let link = store.connect_task(a.id.clone(), "GitHub".into(), "o/r#24".into(), "https://x/24".into()).unwrap();
+        assert_eq!((link.connector.as_str(), link.outside_id.as_str()), ("github", "o/r#24"));
+        let taken = store.connect_task(b.id.clone(), "github".into(), "o/r#24".into(), String::new()).unwrap_err();
+        assert!(taken.to_string().contains("linked to"), "{taken}");
+        assert!(store.connect_task(a.id.clone(), "bad name!".into(), "1".into(), String::new()).is_err());
+
+        // Connecting again moves the link; the id stays.
+        let moved = store.connect_task(a.id.clone(), "github".into(), "o/r#25".into(), String::new()).unwrap();
+        assert_eq!(moved.id, link.id);
+        assert!(store.outside_link("github".into(), "o/r#24".into()).unwrap().is_none());
+        assert_eq!(store.outside_link("github".into(), "o/r#25".into()).unwrap().unwrap().task_id, a.id);
+        store.connect_task(b.id.clone(), "linear".into(), "ENG-1".into(), String::new()).unwrap();
+        assert_eq!(store.outside_links(None, Some("github".into())).unwrap().len(), 1);
+        assert_eq!(store.outside_links(Some(b.id.clone()), None).unwrap().len(), 1);
+
+        assert!(store.set_outside_state(a.id.clone(), "github".into(), "[1]".into()).is_err());
+        let agreed = store.set_outside_state(a.id.clone(), "github".into(), r#"{"title":"A"}"#.into()).unwrap();
+        assert_eq!(agreed.agreed, r#"{"title":"A"}"#);
+        assert!(store.set_outside_state(b.id.clone(), "github".into(), "{}".into()).is_err());
+
+        let fields: Vec<String> = store.task_history(a.id.clone()).unwrap().into_iter().map(|h| h.field).collect();
+        assert_eq!(fields.iter().filter(|f| *f == "outside link").count(), 2, "{fields:?}");
+
+        let other = self::store();
+        other.import_json(store.export_json().unwrap(), ImportMode::Merge).unwrap();
+        assert_eq!(other.outside_links(None, None).unwrap(), store.outside_links(None, None).unwrap());
+
+        store.disconnect_task(a.id.clone(), "github".into()).unwrap();
+        assert!(store.disconnect_task(a.id.clone(), "github".into()).is_err());
+        assert!(store.outside_links(Some(a.id.clone()), None).unwrap().is_empty());
+        // Restoring the disconnect brings the link back as it was, with its id.
+        let seq: i64 = store
+            .connection()
+            .query_row("SELECT seq FROM entity_change WHERE entity = 'outside' AND field = 'deleted'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        store.restore_change(format!("e{seq}")).unwrap();
+        let back = store.outside_links(Some(a.id.clone()), None).unwrap();
+        assert_eq!((back[0].id.as_str(), back[0].agreed.as_str()), (link.id.as_str(), r#"{"title":"A"}"#));
+        store.disconnect_task(a.id.clone(), "github".into()).unwrap();
+        store.delete_task(b.id.clone()).unwrap();
+        assert!(store.outside_links(None, None).unwrap().is_empty());
+    }
+
+    #[test]
     fn a_store_from_a_build_before_item_links_took_its_place_still_gets_them() {
         let dir = std::env::temp_dir().join(format!("openboard-migrate-{}", uuid::Uuid::new_v4()));
         let path = dir.join("store.sqlite").to_string_lossy().into_owned();
@@ -2643,8 +2823,9 @@ mod tests {
         let device = db::device_id(&store.connection()).unwrap();
         // That build ran the three sync migrations where `add_item_links` now is, and had no links.
         let latest: i64 = store.connection().query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
-        store.connection().execute_batch("DROP TABLE item_link").unwrap();
-        store.connection().pragma_update(None, "user_version", latest - 2).unwrap();
+        // Later migrations (`ensure_item_links`, outside links) hadn't come yet either.
+        store.connection().execute_batch("DROP TABLE item_link; DROP TABLE outside_link").unwrap();
+        store.connection().pragma_update(None, "user_version", latest - 3).unwrap();
         drop(store);
 
         let store = ProjectStore::open(path).unwrap();

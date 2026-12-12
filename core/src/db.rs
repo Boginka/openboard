@@ -6,8 +6,8 @@ use crate::clock::Clock;
 use crate::error::CoreError;
 use crate::feed::{self, Target};
 use crate::model::{
-    AgentSession, Cycle, DEFAULT_PROJECT_ICON, ItemLink, Lane, LinkKind, Module, PROJECT_COLORS, Pin, PinKind, Project,
-    TaskChange, TaskItem, TaskLabel, TaskStatus, suggested_key,
+    AgentSession, Cycle, DEFAULT_PROJECT_ICON, ItemLink, Lane, LinkKind, Module, OutsideLink, PROJECT_COLORS, Pin,
+    PinKind, Project, TaskChange, TaskItem, TaskLabel, TaskStatus, suggested_key,
 };
 
 type Migration = fn(&Connection) -> Result<(), CoreError>;
@@ -31,6 +31,7 @@ const MIGRATIONS: &[Migration] = &[
     feed::create_table,
     add_sync_history,
     ensure_item_links,
+    add_outside_links,
 ];
 
 pub(crate) const DEFAULT_LANES: [(&str, TaskStatus); 4] = [
@@ -348,6 +349,112 @@ pub(crate) fn item_links(conn: &Connection, task_id: Option<&str>) -> Result<Vec
     )?;
     let rows = statement.query_map([task_id], item_link_from_row)?;
     Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// Work items tied to items outside OpenBoard by a connector (`OutsideLink`).
+fn add_outside_links(conn: &Connection) -> Result<(), CoreError> {
+    conn.execute_batch(
+        r"
+        CREATE TABLE outside_link (
+            id          TEXT PRIMARY KEY,
+            task_id     TEXT NOT NULL REFERENCES task(id) ON DELETE CASCADE,
+            connector   TEXT NOT NULL,
+            outside_id  TEXT NOT NULL,
+            url         TEXT NOT NULL DEFAULT '',
+            agreed      TEXT NOT NULL DEFAULT '',
+            created_at  INTEGER NOT NULL,
+            updated_at  INTEGER NOT NULL DEFAULT 0,
+            UNIQUE (connector, outside_id),
+            UNIQUE (task_id, connector)
+        );
+        ",
+    )?;
+    Ok(())
+}
+
+const OUTSIDE_COLUMNS: &str = "id, task_id, connector, outside_id, url, agreed, created_at, updated_at";
+
+fn outside_link_from_row(row: &Row<'_>) -> rusqlite::Result<OutsideLink> {
+    Ok(OutsideLink {
+        id: row.get(0)?,
+        task_id: row.get(1)?,
+        connector: row.get(2)?,
+        outside_id: row.get(3)?,
+        url: row.get(4)?,
+        agreed: row.get(5)?,
+        created_at: row.get(6)?,
+        updated_at: row.get(7)?,
+    })
+}
+
+/// Outside links, of one task or one connector or both, oldest first.
+pub(crate) fn outside_links(
+    conn: &Connection,
+    task_id: Option<&str>,
+    connector: Option<&str>,
+) -> Result<Vec<OutsideLink>, CoreError> {
+    let mut statement = conn.prepare_cached(&format!(
+        "SELECT {OUTSIDE_COLUMNS} FROM outside_link WHERE (?1 IS NULL OR task_id = ?1) AND (?2 IS NULL OR connector = ?2)
+         ORDER BY created_at, id"
+    ))?;
+    let rows = statement.query_map(params![task_id, connector], outside_link_from_row)?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+pub(crate) fn outside_link(conn: &Connection, id: &str) -> Result<OutsideLink, CoreError> {
+    conn.query_row(&format!("SELECT {OUTSIDE_COLUMNS} FROM outside_link WHERE id = ?1"), [id], outside_link_from_row)
+        .optional()?
+        .ok_or_else(|| CoreError::not_found(id))
+}
+
+/// The link of `connector` that is `outside_id` over there, or that `task_id` has.
+pub(crate) fn outside_link_by(
+    conn: &Connection,
+    connector: &str,
+    outside_id: Option<&str>,
+    task_id: Option<&str>,
+) -> Result<Option<OutsideLink>, CoreError> {
+    Ok(conn
+        .query_row(
+            &format!(
+                "SELECT {OUTSIDE_COLUMNS} FROM outside_link
+                 WHERE connector = ?1 AND (outside_id = ?2 OR task_id = ?3) ORDER BY outside_id = ?2 DESC LIMIT 1"
+            ),
+            params![connector, outside_id, task_id],
+            outside_link_from_row,
+        )
+        .optional()?)
+}
+
+pub(crate) fn write_outside_link(conn: &Connection, link: &OutsideLink) -> Result<(), CoreError> {
+    conn.prepare_cached(&format!(
+        "INSERT INTO outside_link ({OUTSIDE_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT (id) DO UPDATE SET task_id = excluded.task_id, connector = excluded.connector,
+             outside_id = excluded.outside_id, url = excluded.url, agreed = excluded.agreed,
+             created_at = excluded.created_at, updated_at = excluded.updated_at"
+    ))?
+    .execute(params![
+        link.id,
+        link.task_id,
+        link.connector,
+        link.outside_id,
+        link.url,
+        link.agreed,
+        link.created_at,
+        link.updated_at
+    ])?;
+    Ok(())
+}
+
+/// Saves an outside link and records it in the change feed (as `outside`, in its task's project).
+pub(crate) fn upsert_outside_link(conn: &Connection, link: &OutsideLink) -> Result<(), CoreError> {
+    in_write(conn, || {
+        let before = outside_link(conn, &link.id).ok();
+        write_outside_link(conn, link)?;
+        let project_id = task(conn, &link.task_id)?.project_id;
+        let target = Target { entity: "outside", id: &link.id, project_id: &project_id };
+        feed::record_row(conn, &target, before.as_ref(), link, &[])
+    })
 }
 
 pub(crate) fn item_link(conn: &Connection, id: &str) -> Result<ItemLink, CoreError> {
@@ -1467,6 +1574,11 @@ pub(crate) fn delete_row(conn: &Connection, entity: &str, id: &str) -> Result<us
         "lane" | "label" | "cycle" | "module" | "task" | "pin" => {
             (entity, format!("SELECT project_id FROM {entity} WHERE id = ?1"))
         }
+        "outside" => (
+            "outside_link",
+            "SELECT task.project_id FROM outside_link JOIN task ON task.id = outside_link.task_id WHERE outside_link.id = ?1"
+                .to_string(),
+        ),
         // A link belongs to its source task's project.
         "link" => (
             "item_link",
@@ -1498,6 +1610,8 @@ fn keep_deleted(conn: &Connection, entity: &str, id: &str, project_id: &str) -> 
         "module" => module(conn, id).map(|row| (row.name.clone(), json(serde_json::to_value(row))))?,
         "task" => task(conn, id).map(|row| (row.title.clone(), json(serde_json::to_value(row))))?,
         "link" => item_link(conn, id).map(|row| (row.kind.as_str().to_string(), json(serde_json::to_value(row))))?,
+        "outside" => outside_link(conn, id)
+            .map(|row| (format!("{} {}", row.connector, row.outside_id), json(serde_json::to_value(row))))?,
         _ => (String::new(), json(serde_json::to_value(pin(conn, id)?))),
     };
     conn.prepare_cached(
