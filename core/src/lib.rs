@@ -2,6 +2,7 @@ uniffi::setup_scaffolding!();
 
 pub mod agent;
 pub mod cli;
+mod clock;
 mod db;
 mod error;
 pub mod ffi;

@@ -202,7 +202,7 @@ pub(crate) fn import(connection: &mut Connection, json: &str, mode: ImportMode) 
     }
     for change in &file.history {
         if with_history.contains(change.task_id.as_str()) && db::task(&transaction, &change.task_id).is_ok() {
-            db::record_change(&transaction, change)?;
+            db::record_change(&transaction, change, false)?;
         }
     }
     // A pin whose item is missing or in another project is dropped, not an error. A pin for an item

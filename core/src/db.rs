@@ -2,6 +2,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
+use crate::clock::Clock;
 use crate::error::CoreError;
 use crate::model::{
     AgentSession, Cycle, DEFAULT_PROJECT_ICON, ItemLink, Lane, LinkKind, Module, PROJECT_COLORS, Pin, PinKind, Project,
@@ -25,6 +26,7 @@ const MIGRATIONS: &[Migration] = &[
     add_project_repository,
     add_history_actor,
     add_item_links,
+    add_device_and_clock,
 ];
 
 pub(crate) const DEFAULT_LANES: [(&str, TaskStatus); 4] = [
@@ -450,9 +452,46 @@ fn add_history_actor(conn: &Connection) -> Result<(), CoreError> {
     Ok(())
 }
 
-pub(crate) fn record_change(conn: &Connection, change: &TaskChange) -> Result<(), CoreError> {
+/// Each store is a device with its own id, made once and never exported, and keeps the latest edit
+/// clock it gave or saw, so the clock never goes back across restarts or between the app and the
+/// command.
+fn add_device_and_clock(conn: &Connection) -> Result<(), CoreError> {
+    conn.execute_batch(
+        r"
+        CREATE TABLE device (
+            id     TEXT NOT NULL,
+            clock  TEXT NOT NULL DEFAULT ''
+        );
+        INSERT INTO device (id) VALUES (lower(hex(randomblob(8))));
+        ALTER TABLE task_change ADD COLUMN device TEXT NOT NULL DEFAULT '';
+        ALTER TABLE task_change ADD COLUMN clock TEXT NOT NULL DEFAULT '';
+        ",
+    )?;
+    Ok(())
+}
+
+/// This store's device id.
+pub(crate) fn device_id(conn: &Connection) -> Result<String, CoreError> {
+    Ok(conn.prepare_cached("SELECT id FROM device")?.query_row([], |row| row.get(0))?)
+}
+
+/// The clock for a local edit made now, saved as the store's latest. Call it inside the edit's
+/// write transaction, so two connections never hand out the same clock.
+pub(crate) fn next_clock(conn: &Connection) -> Result<String, CoreError> {
+    let (device, last): (String, String) =
+        conn.prepare_cached("SELECT id, clock FROM device")?.query_row([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    let clock = Clock::tick(Clock::parse(&last).as_ref(), now_millis(), &device).to_string();
+    conn.prepare_cached("UPDATE device SET clock = ?1")?.execute([&clock])?;
+    Ok(clock)
+}
+
+/// Saves a history entry. A local edit is `stamped` with this device and a new clock; history read
+/// from an export file keeps neither, since it was made before it got here.
+pub(crate) fn record_change(conn: &Connection, change: &TaskChange, stamped: bool) -> Result<(), CoreError> {
+    let (device, clock) = if stamped { (device_id(conn)?, next_clock(conn)?) } else { Default::default() };
     conn.prepare_cached(
-        "INSERT INTO task_change (task_id, at, field, old_value, new_value, actor) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT INTO task_change (task_id, at, field, old_value, new_value, actor, device, clock)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
     )?
     .execute(params![
         change.task_id,
@@ -460,7 +499,9 @@ pub(crate) fn record_change(conn: &Connection, change: &TaskChange) -> Result<()
         change.field,
         change.old_value,
         change.new_value,
-        change.actor
+        change.actor,
+        device,
+        clock
     ])?;
     Ok(())
 }
@@ -491,10 +532,11 @@ pub(crate) fn latest_change(conn: &Connection, task_id: &str) -> Result<Option<L
     })
 }
 
-/// Gives an existing change a new value and time.
+/// Gives an existing change a new value and time, and a new clock: it's a new edit to the field.
 pub(crate) fn extend_change(conn: &Connection, seq: i64, new_value: &str, at: i64) -> Result<(), CoreError> {
-    conn.prepare_cached("UPDATE task_change SET new_value = ?2, at = ?3 WHERE seq = ?1")?
-        .execute(params![seq, new_value, at])?;
+    let clock = next_clock(conn)?;
+    conn.prepare_cached("UPDATE task_change SET new_value = ?2, at = ?3, clock = ?4 WHERE seq = ?1")?
+        .execute(params![seq, new_value, at, clock])?;
     Ok(())
 }
 

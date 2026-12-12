@@ -993,6 +993,7 @@ fn record(
             new_value: new.into(),
             actor: actor.into(),
         },
+        true,
     )
 }
 
@@ -2539,5 +2540,59 @@ mod tests {
         let history_fields: Vec<String> =
             store.task_history(a.id.clone()).unwrap().into_iter().map(|h| h.field).collect();
         assert!(history_fields.iter().any(|f| f == "links"));
+    }
+
+    #[test]
+    fn a_store_is_one_device_and_stamps_each_edit_with_a_growing_clock() {
+        let dir = std::env::temp_dir().join(format!("openboard-device-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("store.sqlite").to_string_lossy().into_owned();
+        let store = ProjectStore::open(path.clone()).unwrap();
+        let device = db::device_id(&store.connection()).unwrap();
+        assert!(crate::clock::is_device_id(&device), "{device}");
+
+        let project = store.create_project("Test".into()).unwrap();
+        let mut task = store.create_task(lane(&store, &project, TaskStatus::Todo).id, "One".into(), false).unwrap();
+        task.priority = Priority::High;
+        task = store.update_task(task).unwrap();
+        task.title = "Two".into();
+        store.update_task(task.clone()).unwrap();
+        let stamps = |store: &ProjectStore| -> Vec<(String, String)> {
+            let connection = store.connection();
+            let mut statement = connection.prepare("SELECT device, clock FROM task_change ORDER BY seq").unwrap();
+            statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?))).unwrap().map(Result::unwrap).collect()
+        };
+        let first = stamps(&store);
+        assert!(first.len() >= 3, "{first:?}");
+        assert!(first.iter().all(|(stamp, _)| *stamp == device));
+        let clocks: Vec<&String> = first.iter().map(|(_, clock)| clock).collect();
+        assert!(clocks.windows(2).all(|pair| pair[0] < pair[1]), "{clocks:?}");
+        assert!(clocks.iter().all(|clock| crate::clock::Clock::parse(clock).is_some_and(|c| c.device == device)));
+
+        // Folding a title edit into the last entry gives it a newer clock.
+        task.title = "Three".into();
+        store.update_task(task).unwrap();
+        let folded = stamps(&store);
+        assert_eq!(folded.len(), first.len());
+        assert!(folded.last().unwrap().1 > first.last().unwrap().1);
+
+        // The same file opened again is the same device, and its clock goes on from where it was.
+        drop(store);
+        let reopened = ProjectStore::open(path).unwrap();
+        assert_eq!(db::device_id(&reopened.connection()).unwrap(), device);
+        let last = folded.last().unwrap().1.clone();
+        assert!(db::next_clock(&reopened.connection()).unwrap() > last);
+
+        // Exports leave the id out; an import keeps the importing store's own id and leaves the
+        // file's history unstamped.
+        let export = reopened.export_json().unwrap();
+        assert!(!export.contains(&device));
+        let other = ProjectStore::open(IN_MEMORY.into()).unwrap();
+        let other_device = db::device_id(&other.connection()).unwrap();
+        assert_ne!(other_device, device);
+        other.import_json(export, ImportMode::Replace).unwrap();
+        assert_eq!(db::device_id(&other.connection()).unwrap(), other_device);
+        assert!(stamps(&other).iter().all(|(device, clock)| device.is_empty() && clock.is_empty()));
+        drop(reopened);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
