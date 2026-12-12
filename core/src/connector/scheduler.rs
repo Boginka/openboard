@@ -4,6 +4,7 @@
 //! One run of a connector at a time, and one scheduler per connectors folder: the app and `serve`
 //! never both run them (a lock file in the folder).
 
+use super::schedule::Schedule;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -85,6 +86,10 @@ struct State {
     /// `on-change`: the newest change it has seen, and when the board last changed for it.
     seen: HashMap<String, i64>,
     changed: HashMap<String, Instant>,
+    /// `schedule`: when its next run is due, worked out from (the run it follows, its `every`).
+    next: HashMap<String, (i64, String, Option<i64>)>,
+    /// `schedule` with a cron line that never ran: counted from when it was first seen.
+    first_seen: HashMap<String, i64>,
 }
 
 pub struct Scheduler {
@@ -225,9 +230,24 @@ fn is_due(shared: &Shared, state: &mut State, connector: &Installed, latest: i64
     match connector.manifest.mode {
         Mode::Manual => false,
         Mode::Schedule => {
-            let every = connector.saved.every.as_deref().and_then(super::manifest::parse_duration);
-            let every = every.or(connector.manifest.every_seconds()).unwrap_or(300) as i64 * 1000;
-            connector.last_run.as_ref().is_none_or(|run| crate::db::now_millis() - run.started_at >= every)
+            let now = crate::db::now_millis();
+            let every = connector.saved.every.clone().or(connector.manifest.every.clone()).unwrap_or_default();
+            let Ok(schedule) = Schedule::parse(&every) else { return false };
+            // A duration runs at once the first time; a cron line waits for its time.
+            let anchor = match (&connector.last_run, schedule.is_cron()) {
+                (Some(run), _) => run.started_at,
+                (None, false) => return true,
+                (None, true) => *state.first_seen.entry(id.clone()).or_insert(now),
+            };
+            let next = match state.next.get(id) {
+                Some((at, text, next)) if *at == anchor && *text == every => *next,
+                _ => {
+                    let next = schedule.next_after(anchor);
+                    state.next.insert(id.clone(), (anchor, every, next));
+                    next
+                }
+            };
+            next.is_some_and(|next| now >= next)
         }
         Mode::Always => state.backoff.get(id).is_none_or(|(next, _)| Instant::now() >= *next),
         Mode::OnChange => {

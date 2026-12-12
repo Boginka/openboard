@@ -61,7 +61,7 @@ inbox/
 | `author`, `homepage` | no | Shown when it's added. |
 | `run` | yes | The program per platform (`macos`, `linux`, `windows`): a path inside the folder. |
 | `mode` | yes | When it runs; below. |
-| `every` | with `schedule` | How often at most: `30s`, `5m`, `1h`, `1d`; at least `1m`. People can make it slower. |
+| `every` | with `schedule` | How often at most: a duration (`30s`, `5m`, `1h`, `1d`; at least `1m`) or a cron line in local time (`0 9 * * 1-5`, `@daily`). People can pick a slower pace or their own cron line, never one that runs more often. |
 | `permissions` | yes | What it may do; below. |
 | `check` | no | `true` if it answers `check` (Test Connection). |
 | `settings`, `project_settings` | no | Fields people fill in; below. |
@@ -70,7 +70,13 @@ inbox/
 
 ### Modes
 
-- `schedule`: every `every`, while the app is open (or `openboard connector serve` runs).
+- `schedule`: every `every`, while the app is open (or `openboard connector serve` runs). A
+  duration runs at once the first time, then that long after each run started. A cron line runs at
+  its times: five fields, minute (0-59), hour (0-23), day (1-31), month (1-12 or `jan`-`dec`), and
+  weekday (0-7, Sunday is 0 and 7, or `sun`-`sat`), each `*`, a number, a range `a-b`, a step `*/n`
+  or `a-b/n`, or a list `1,15`; when day and weekday are both set, either one runs. `@hourly`,
+  `@daily`, `@weekly`, `@monthly`, and `@yearly` stand for the usual lines. A time missed while
+  nothing ran comes once, at the next start.
 - `always`: kept running; started again after it ends, with a pause that doubles up to five
   minutes (from one second again after it ran for a minute). For connectors that listen.
 - `on-change`: a few seconds after someone else changed the board. Its own writes don't wake it.

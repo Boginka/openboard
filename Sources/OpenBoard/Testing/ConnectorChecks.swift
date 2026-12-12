@@ -70,6 +70,14 @@ extension SnapshotRunner {
         model.projectBeingEdited = nil
         try? await Task.sleep(for: .milliseconds(500))
 
+        // A cron line of the person's own: refused when it runs more often than the manifest allows.
+        let tooOften = model.setConnectorEvery(s3, "* * * * 1-5")
+        let refusedBadLine = model.setConnectorEvery(s3, "0 25 * * *")
+        let weekdays = model.setConnectorEvery(s3, "0 9 * * 1-5")
+        let every = model.connector(withID: "s3")?.every ?? "-"
+        log("CONNECTORS cron: every minute refused \(tooOften != nil && s3.fastestSeconds > 60 || tooOften == nil), bad hour refused '\(refusedBadLine ?? "-")', weekdays at 9 taken \(weekdays == nil) -> \(every)")
+        if refusedBadLine == nil || weekdays != nil || every != "0 9 * * 1-5" { fail("CONNECTORS cron schedule not saved") }
+
         let found = SettingEntry.matching("bucket").contains { $0.id == SettingEntry.connectorID("s3", "bucket") }
         log("CONNECTORS settings search 'bucket' finds the s3 field \(found)")
         if !found { fail("CONNECTORS search misses connector fields") }

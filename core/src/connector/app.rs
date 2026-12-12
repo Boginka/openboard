@@ -86,6 +86,10 @@ pub struct ConnectorInfo {
     /// How often a `schedule` connector runs here, and the fastest its manifest allows.
     pub every: String,
     pub fastest: String,
+    /// The shortest wait its manifest allows between runs, in seconds, for the choices offered.
+    pub fastest_seconds: u64,
+    /// When it runs next, if it's a `schedule` connector that's on (milliseconds).
+    pub next_run: Option<i64>,
     pub enabled: bool,
     pub permissions: Vec<ConnectorPermission>,
     pub check: bool,
@@ -195,6 +199,8 @@ impl ConnectorHub {
             mode: mode_name(manifest.mode).into(),
             every: saved.every.clone().or(manifest.every.clone()).unwrap_or_default(),
             fastest: manifest.every.clone().unwrap_or_default(),
+            fastest_seconds: manifest.schedule().map_or(0, |schedule| schedule.shortest_gap()),
+            next_run: super::next_run(installed),
             enabled: saved.enabled,
             permissions: manifest
                 .permissions

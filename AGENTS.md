@@ -96,7 +96,9 @@ openboard connector add FOLDER [--yes]              shows what it asks for; --ye
 openboard connector set ID KEY [VALUE] [--project P] [--unset]
                                                     a setting; a secret is read from stdin
 openboard connector enable|disable ID [--project P] turn it, or its work for a project, on or off
-openboard connector every ID 10m|default            run a scheduled connector less often
+openboard connector every ID 10m|"0 9 * * 1-5"|default
+                                                    run a scheduled connector less often, or at the
+                                                    times of a cron line (local time)
 openboard connector run ID [--check | --options NAME | --action ID [--input PATH]]
 openboard connector log ID | remove ID --yes
 openboard connector serve                           run turned-on connectors by their mode until stopped

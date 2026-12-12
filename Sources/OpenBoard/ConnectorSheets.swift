@@ -63,48 +63,92 @@ struct AddConnectorSheet: View {
     }
 }
 
-/// How often a scheduled connector runs: its own pace, or slower.
+/// How often or when a scheduled connector runs: its own pace, a slower one, or a cron line of the
+/// person's own (Custom…), with when it runs next.
 struct EveryPicker: View {
     let model: AppModel
     let connector: ConnectorInfo
+    @ViewState private var isCustom = false
+    @ViewState private var draft: String?
+    @ViewState private var refused: String?
 
-    private static let paces = ["1m", "5m", "15m", "30m", "1h", "6h", "1d"]
+    private static let custom = "custom"
+    private static let paces: [(String, UInt64, String)] = [
+        ("1m", 60, "Every minute"), ("5m", 300, "Every 5 minutes"), ("15m", 900, "Every 15 minutes"),
+        ("30m", 1800, "Every 30 minutes"), ("1h", 3600, "Every hour"), ("6h", 21_600, "Every 6 hours"),
+        ("1d", 86_400, "Every day"),
+    ]
 
-    private var choices: [String] {
-        let fastest = seconds(connector.fastest) ?? 60
-        return Self.paces.filter { (seconds($0) ?? 0) >= fastest }
+    private var choices: [(String, String)] {
+        var choices = Self.paces.filter { $0.1 >= connector.fastestSeconds }.map { ($0.0, $0.2) }
+        if !choices.contains(where: { $0.0 == connector.fastest }), !connector.fastest.isEmpty {
+            choices.insert((connector.fastest, "As often as it allows (\(connector.fastest))"), at: 0)
+        }
+        return choices
+    }
+
+    private var showsCustom: Bool {
+        isCustom || !choices.contains { $0.0 == connector.every }
     }
 
     var body: some View {
-        Picker("How often", selection: Binding(
-            get: { connector.every },
-            set: { model.setConnectorEvery(connector, $0 == connector.fastest ? nil : $0) }
-        )) {
-            ForEach(Array(Set(choices + [connector.every, connector.fastest]).filter { !$0.isEmpty })
-                .sorted { (seconds($0) ?? 0) < (seconds($1) ?? 0) }, id: \.self) { pace in
-                Text(title(pace)).tag(pace)
+        VStack(alignment: .leading, spacing: 6) {
+            Picker("How often", selection: Binding(
+                get: { showsCustom ? Self.custom : connector.every },
+                set: { pace in
+                    refused = nil
+                    if pace == Self.custom {
+                        isCustom = true
+                    } else {
+                        isCustom = false
+                        draft = nil
+                        refused = model.setConnectorEvery(connector, pace == connector.fastest ? nil : pace)
+                    }
+                }
+            )) {
+                ForEach(choices, id: \.0) { Text($0.1).tag($0.0) }
+                Divider()
+                Text("Custom…").tag(Self.custom)
+            }
+            if showsCustom {
+                LabeledContent("Schedule") {
+                    TextField("Schedule", text: Binding(get: { draft ?? connector.every }, set: { draft = $0 }),
+                              prompt: Text("0 9 * * 1-5 or 2h"))
+                        .labelsHidden()
+                        .font(.body.monospaced())
+                        .multilineTextAlignment(.trailing)
+                        .onSubmit(commit)
+                }
+            }
+            if let refused {
+                Label(refused, systemImage: "exclamationmark.circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            } else if showsCustom {
+                Text("A duration (30m, 2h) or a cron line in local time: minute, hour, day, month, weekday, like 0 9 * * 1-5 for weekdays at 9, or @daily.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let next = connector.nextRun {
+                Text("Next run \(Self.when(next))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
     }
 
-    private func title(_ pace: String) -> String {
-        guard let value = seconds(pace) else { return pace }
-        switch value {
-        case ..<3600: return value == 60 ? "Every minute" : "Every \(value / 60) minutes"
-        case ..<86400: return value == 3600 ? "Every hour" : "Every \(value / 3600) hours"
-        default: return value == 86400 ? "Every day" : "Every \(value / 86400) days"
-        }
+    private func commit() {
+        guard let draft else { return }
+        let text = draft.trimmingCharacters(in: .whitespaces)
+        refused = model.setConnectorEvery(connector, text.isEmpty || text == connector.fastest ? nil : text)
+        if refused == nil { self.draft = nil }
     }
 
-    private func seconds(_ pace: String) -> Int? {
-        guard let unit = pace.last, let number = Int(pace.dropLast()) else { return nil }
-        switch unit {
-        case "s": return number
-        case "m": return number * 60
-        case "h": return number * 3600
-        case "d": return number * 86400
-        default: return nil
-        }
+    static func when(_ millis: Int64) -> String {
+        let date = Date(timeIntervalSince1970: Double(millis) / 1000)
+        if date.timeIntervalSinceNow < 60 { return "now" }
+        return date.formatted(.relative(presentation: .named)) + ", " + date.formatted(date: .abbreviated, time: .shortened)
     }
 }
 

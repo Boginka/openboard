@@ -49,9 +49,16 @@ extension AppModel {
         reloadConnectors()
     }
 
-    func setConnectorEvery(_ connector: ConnectorInfo, _ every: String?) {
-        attempt { try connectorHub.setEvery(id: connector.id, every: every) }
-        reloadConnectors()
+    /// A pace or a cron line of the person's own. Returns why it was refused, to show under it.
+    @discardableResult
+    func setConnectorEvery(_ connector: ConnectorInfo, _ every: String?) -> String? {
+        defer { reloadConnectors() }
+        do {
+            try connectorHub.setEvery(id: connector.id, every: every)
+            return nil
+        } catch {
+            return error.userMessage
+        }
     }
 
     func connectorProject(_ connector: ConnectorInfo, projectID: String) -> ConnectorProjectInfo? {
@@ -150,7 +157,7 @@ extension ConnectorInfo {
 
     var modeTitle: String {
         switch mode {
-        case "schedule": every.isEmpty ? "On a schedule" : "Every \(every)"
+        case "schedule": every.isEmpty ? "On a schedule" : (every.contains(" ") || every.hasPrefix("@") ? "At \(every)" : "Every \(every)")
         case "always": "Always running"
         case "on-change": "When the board changes"
         default: "When you run it"

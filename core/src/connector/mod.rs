@@ -12,9 +12,11 @@ pub mod command;
 pub mod guard;
 pub mod manifest;
 pub mod runner;
+pub mod schedule;
 pub mod scheduler;
 pub mod secrets;
 
+use schedule::Schedule;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -35,7 +37,7 @@ pub struct Saved {
     /// The permissions the person agreed to; an update asking for more asks again.
     #[serde(default)]
     pub granted: Vec<Permission>,
-    /// Slower than the manifest's `every`, if the person chose so.
+    /// The person's own `every` (a duration or a cron line), never more often than the manifest's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub every: Option<String>,
     #[serde(default)]
@@ -308,21 +310,22 @@ impl Connectors {
         self.save(id, &saved)
     }
 
-    /// Runs a `schedule` connector less often than its manifest allows (never more often).
+    /// Runs a `schedule` connector less often than its manifest allows (never more often): a
+    /// duration or a cron line, checked by the shortest wait between its runs.
     pub fn set_every(&self, id: &str, every: Option<String>) -> Result<(), CoreError> {
         let installed = self.get(id)?;
-        let fastest = installed.manifest.every_seconds();
-        if installed.manifest.mode != Mode::Schedule || fastest.is_none() {
+        let Some(own) = installed.manifest.schedule().filter(|_| installed.manifest.mode == Mode::Schedule) else {
             return Err(CoreError::invalid(format!("{} doesn't run on a schedule.", installed.manifest.name)));
-        }
+        };
+        let every = every.map(|every| every.trim().to_string()).filter(|every| !every.is_empty());
         if let Some(every) = &every {
-            let seconds = manifest::parse_duration(every)
-                .ok_or_else(|| CoreError::invalid(format!("'{every}' is not a duration like 5m or 1h.")))?;
-            if Some(seconds) < fastest {
+            let chosen = Schedule::parse(every).map_err(|message| CoreError::invalid(format!("{message}.")))?;
+            let fastest = own.shortest_gap();
+            if chosen.shortest_gap() < fastest {
                 return Err(CoreError::invalid(format!(
                     "{} runs at most every {}.",
                     installed.manifest.name,
-                    installed.manifest.every.as_deref().unwrap_or_default()
+                    schedule::format_gap(fastest)
                 )));
             }
         }
@@ -523,6 +526,24 @@ fn clear_quarantine(folder: &Path) {
     }
 }
 
+/// When a `schedule` connector that's on runs next (milliseconds): after its last run by its
+/// `every`, now if a duration never ran, the coming time of a cron line that never ran.
+pub fn next_run(installed: &Installed) -> Option<i64> {
+    let saved = &installed.saved;
+    let on = saved.enabled || saved.projects.values().any(|project| project.enabled);
+    if installed.manifest.mode != Mode::Schedule || !on || !missing(installed).is_empty() {
+        return None;
+    }
+    let every = saved.every.as_deref().or(installed.manifest.every.as_deref())?;
+    let schedule = Schedule::parse(every).ok()?;
+    let now = crate::db::now_millis();
+    match &installed.last_run {
+        Some(run) => schedule.next_after(run.started_at).map(|next| next.max(now)),
+        None if schedule.is_cron() => schedule.next_after(now),
+        None => Some(now),
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -604,6 +625,12 @@ pub(crate) mod tests {
         );
 
         assert!(connectors.set_every("github", Some("1m".into())).is_err());
+        // A cron line, checked by its shortest wait: every minute is too often, weekdays at 9 not.
+        let error = connectors.set_every("github", Some("* * * * *".into())).unwrap_err();
+        assert!(error.to_string().contains("at most every 5m"), "{error}");
+        assert!(connectors.set_every("github", Some("0 9 * * 1-5 *".into())).is_err());
+        connectors.set_every("github", Some(" 0 9 * * 1-5 ".into())).unwrap();
+        assert_eq!(connectors.get("github").unwrap().saved.every.as_deref(), Some("0 9 * * 1-5"));
         connectors.set_every("github", Some("1h".into())).unwrap();
 
         // A newer version asking for more keeps what was chosen and asks only for what's new.

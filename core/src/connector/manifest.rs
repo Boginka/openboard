@@ -1,6 +1,7 @@
 //! `connector.json`: what a connector is, how it runs, what it may do, and the settings it asks for.
 //! Read and checked before anything of the connector runs (the formats are in `CONNECTORS.md`).
 
+use super::schedule::Schedule;
 use std::collections::HashSet;
 use std::path::{Component, Path};
 
@@ -68,7 +69,7 @@ impl Run {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Mode {
-    /// Every `every`, or slower if the user says so.
+    /// Every `every` (a duration or a cron line), or less often if the user says so.
     Schedule,
     /// Kept running while the app is open, restarted after a crash.
     Always,
@@ -245,16 +246,17 @@ impl Manifest {
         }
         match (self.mode, &self.every) {
             (Mode::Schedule, None) => {
-                return Err(invalid("a 'schedule' connector says how often in 'every', like \"5m\""));
+                return Err(invalid(
+                    "a 'schedule' connector says how often in 'every', like \"5m\" or \"0 9 * * 1-5\"",
+                ));
             }
-            (Mode::Schedule, Some(every)) => match parse_duration(every) {
-                Some(seconds) if seconds >= MIN_EVERY_SECONDS => {}
-                Some(_) => return Err(invalid("'every' is at least 1m")),
-                None => return Err(invalid(format!("'{every}' is not a duration like 30s, 5m, or 1h"))),
+            (_, Some(every)) => match Schedule::parse(every) {
+                Ok(Schedule::Every(seconds)) if seconds < MIN_EVERY_SECONDS => {
+                    return Err(invalid("'every' is at least 1m"));
+                }
+                Ok(_) => {}
+                Err(message) => return Err(invalid(message)),
             },
-            (_, Some(every)) if parse_duration(every).is_none() => {
-                return Err(invalid(format!("'{every}' is not a duration like 30s, 5m, or 1h")));
-            }
             _ => {}
         }
         if self.permissions.is_empty() {
@@ -293,9 +295,9 @@ impl Manifest {
         Ok(real)
     }
 
-    /// How often a `schedule` connector may run, in seconds.
-    pub fn every_seconds(&self) -> Option<u64> {
-        self.every.as_deref().and_then(parse_duration)
+    /// When a `schedule` connector runs, as its manifest says.
+    pub fn schedule(&self) -> Option<Schedule> {
+        self.every.as_deref().and_then(|every| Schedule::parse(every).ok())
     }
 
     pub fn has(&self, permission: Permission) -> bool {
@@ -420,13 +422,13 @@ mod tests {
     #[test]
     fn a_manifest_is_read_and_checked() {
         let manifest = with(|_| {}).unwrap();
-        assert_eq!((manifest.mode, manifest.every_seconds()), (Mode::Schedule, Some(300)));
+        assert_eq!((manifest.mode, manifest.schedule()), (Mode::Schedule, Some(Schedule::Every(300))));
         assert!(manifest.has(Permission::Links) && !manifest.has(Permission::Delete));
         assert_eq!(manifest.field("repo", true).unwrap().kind, FieldKind::Text);
         assert!(manifest.field("repo", false).is_none());
 
         type Change = Box<dyn FnOnce(&mut Value)>;
-        let refused: [(&str, Change); 14] = [
+        let refused: [(&str, Change); 15] = [
             ("newer OpenBoard", Box::new(|v| v["contract"] = json!(2))),
             ("'contract' is required", Box::new(|v| v["contract"] = json!(0))),
             ("not a connector id", Box::new(|v| v["id"] = json!("GitHub"))),
@@ -435,6 +437,7 @@ mod tests {
             ("inside the connector's folder", Box::new(|v| v["run"]["macos"] = json!("/usr/bin/true"))),
             ("names no program", Box::new(|v| v["run"] = json!({}))),
             ("at least 1m", Box::new(|v| v["every"] = json!("30s"))),
+            ("not a valid hour", Box::new(|v| v["every"] = json!("0 25 * * *"))),
             (
                 "how often",
                 Box::new(|v| {
@@ -459,6 +462,8 @@ mod tests {
             let error = with(change).unwrap_err().to_string();
             assert!(error.contains(expected), "{expected}: {error}");
         }
+        // `every` may be a cron line.
+        assert!(with(|v| v["every"] = json!("0 9 * * mon-fri")).unwrap().schedule().unwrap().is_cron());
         // A manual connector needs no `every`; a field may look its choices up.
         with(|v| {
             v["mode"] = json!("manual");

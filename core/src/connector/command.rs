@@ -15,7 +15,7 @@ use crate::error::CoreError;
 
 pub const USAGE: &str = "openboard connector list | show ID | add FOLDER [--yes] | remove ID --yes
   | set ID KEY [VALUE] [--project P] [--secret] [--unset] | enable ID [--project P] | disable ID [--project P]
-  | every ID DURATION|default | run ID [--check | --options NAME | --action ID [--input PATH]] [--timeout 60]
+  | every ID DURATION|CRON|default | run ID [--check | --options NAME | --action ID [--input PATH]] [--timeout 60]
   | log ID [--bytes N] | serve";
 
 /// Arguments split into words and `--options` (flags have no value).
@@ -160,7 +160,7 @@ pub fn run(store: &Arc<ProjectStore>, store_path: &str, args: &[String]) -> Resu
         "every" => {
             words.only(&[])?;
             let id = words.word(1, "connector")?;
-            let every = words.word(2, "duration (or default)")?;
+            let every = words.word(2, "duration, cron line in quotes, or default")?;
             connectors.set_every(id, (every != "default").then(|| every.to_string()))?;
             Ok(details(&connectors.get(id)?, store))
         }
@@ -285,6 +285,7 @@ fn summary(installed: &Installed, _store: &ProjectStore) -> Value {
     json!({
         "id": installed.manifest.id, "name": installed.manifest.name, "version": installed.manifest.version,
         "mode": installed.manifest.mode, "every": every(installed), "enabled": installed.saved.enabled,
+        "next_run": super::next_run(installed).map(format_time),
         "missing": missing(installed), "last_run": last_run(installed),
     })
 }
