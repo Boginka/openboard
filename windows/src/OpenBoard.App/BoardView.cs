@@ -539,7 +539,7 @@ public sealed class BoardView
             var left = showsId
                 ? (UIElement)Ui.Row(5, Parts.KindIcon(task.Kind, 12), Ui.Text(Model.Identifier(task), 11, FontWeights.Medium, Ui.TextTertiary))
                 : new Grid();
-            var right = showsPriority ? Parts.PriorityIcon(task.Priority, 12) : null;
+            var right = showsPriority ? Parts.PriorityIcon(task.Priority, 12, isDone) : null;
             column.Children.Add(Ui.Columns("*,auto", left, right));
         }
         if (!isGhost && Model.RenamingTaskId == task.Id)

@@ -63,7 +63,7 @@ public static class Parts
     private static Brush SymbolColor(string hex) =>
         Ui.Solid(Ui.IsDark ? Ui.Lighten(Ui.Hex(hex), 0.28) : Ui.Darken(Ui.Hex(hex), 0.12));
 
-    public static FrameworkElement PriorityIcon(Priority priority, double size = 14)
+    public static FrameworkElement PriorityIcon(Priority priority, double size = 14, bool inDoneLane = false)
     {
         if (priority == Priority.Urgent)
         {
@@ -72,7 +72,7 @@ public static class Parts
                 Width = size,
                 Height = size,
                 CornerRadius = new CornerRadius(3),
-                Background = Ui.HexBrush(Palette.Hex("red")),
+                Background = Ui.HexBrush(priority.UrgentBadgeHex(inDoneLane)),
                 Child = new TextBlock
                 {
                     Text = "!",
