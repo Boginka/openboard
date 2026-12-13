@@ -659,7 +659,10 @@ pub(crate) mod tests {
 
     #[test]
     fn a_folder_with_a_link_or_a_program_outside_is_refused() {
+        #[cfg(unix)]
         let (source, connectors) = fixture(sample(), "#!/bin/sh\n");
+        #[cfg(not(unix))]
+        let (source, _) = fixture(sample(), "#!/bin/sh\n");
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink("/etc/hosts", source.join("hosts")).unwrap();
