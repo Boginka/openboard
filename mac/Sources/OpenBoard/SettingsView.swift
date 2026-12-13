@@ -17,7 +17,8 @@ struct SettingsView: View {
     @ViewState private var selection: String?
     /// The row being pointed out; it clears itself after a moment.
     @ViewState private var revealed: String?
-    @FocusState private var isSearchFocused: Bool
+    /// Bumped by ⌘F to put the keyboard in the search field.
+    @ViewState private var searchFocusRequest = 0
 
     var body: some View {
         NavigationSplitView {
@@ -35,11 +36,8 @@ struct SettingsView: View {
         }
         .background(FixedSidebar())
         .background(SettingsWindowSetup())
-        .searchable(text: $query, placement: .sidebar, prompt: "Search")
-        .searchFocused($isSearchFocused)
-        .onSubmit(of: .search) { selection = results.first?.id }
         .background {
-            Button("Search Settings") { isSearchFocused = true }
+            Button("Search Settings") { searchFocusRequest += 1 }
                 .keyboardShortcut("f")
                 .opacity(0)
                 .allowsHitTesting(false)
@@ -73,7 +71,19 @@ struct SettingsView: View {
         SettingEntry.matching(query).filter { !$0.isPane }
     }
 
+    /// The search field stays put above the panes; only the list under it scrolls.
     private var sidebar: some View {
+        VStack(spacing: 0) {
+            SidebarSearchField(placeholder: "Search", text: $query, focusRequest: searchFocusRequest) {
+                selection = results.first?.id
+            }
+            .padding(.horizontal, 10)
+            .padding(.bottom, 8)
+            paneList
+        }
+    }
+
+    private var paneList: some View {
         List(selection: $selection) {
             if query.isEmpty {
                 ForEach(SettingsTab.allCases, id: \.self) { pane in
