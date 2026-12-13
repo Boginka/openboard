@@ -3,6 +3,15 @@
 Thanks for helping. OpenBoard is kept small on purpose: one person's projects, on their Mac, with
 no accounts or servers. Changes that keep it lean are the easiest to take.
 
+## Finding something to work on
+
+[`FEATURE_PARITY.md`](FEATURE_PARITY.md) is a good place to start. It lists every feature of the
+macOS, Windows, and Linux apps side by side: ✅ done, ◐ partly done (what's missing is in the
+cell), ❌ not there yet. Each ◐ or ❌ is work someone can pick up, often by following how another
+app already does it. The "Headline gaps" under the summary are the biggest ones, and Appendix A
+lists what the core can already do that no app shows yet. Open an issue saying which row you're
+taking, so two people don't build the same thing.
+
 ## Before you start
 
 - **Bugs:** open an issue with what you did, what you expected, and what happened. A screenshot
@@ -73,6 +82,7 @@ to look at will wait until they have one.
 
 - `cargo test` passes and `mac/build.sh` builds without warnings (and, for the Windows or Linux
   app, its own tests and build pass).
+- If you added or finished a feature in one of the apps, its row in `FEATURE_PARITY.md` says so.
 - The branch is up to date with `main`.
 
 By contributing you agree that your work is released under the [MIT license](LICENSE).
