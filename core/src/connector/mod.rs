@@ -127,6 +127,12 @@ impl Connectors {
         &self.root
     }
 
+    /// The plain file holding some of `id`'s secrets because the system had no password store
+    /// (Linux without Secret Service), so it can be pointed out.
+    pub fn secrets_in_file(&self, id: &str) -> Option<PathBuf> {
+        self.secrets.fallback_holding(id)
+    }
+
     pub fn list(&self) -> Result<Vec<Installed>, CoreError> {
         let Ok(entries) = std::fs::read_dir(&self.root) else { return Ok(Vec::new()) };
         let mut installed: Vec<Installed> = entries
