@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Globalization;
 using Microsoft.UI;
 using Microsoft.UI.Input;
+using Microsoft.UI.Text;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -27,7 +28,8 @@ public sealed class MainWindow : Window
 
     private readonly MenuBar menuBar = new();
     private readonly Grid titleBar = new() { Height = 48 };
-    private readonly TextBlock titleBarName = Ui.Caption("OpenBoard");
+    // Bold, like the Linux wordmark, so it doesn't read as another menu. Same weight in both themes.
+    private readonly TextBlock titleBarName = Ui.Text("OpenBoard", 14, FontWeights.Bold).Margin(0, 0, 12, 0);
     private readonly Grid body = new();
     private readonly ColumnDefinition sidebarColumn = new();
     private readonly Canvas sidebarHost = new() { HorizontalAlignment = HorizontalAlignment.Left };
