@@ -433,7 +433,10 @@ private struct ChangeRow: View {
                     }
                     .glassButton(circle: true)
                     .controlSize(.mini)
-                    .help(change.field == "deleted" ? "Bring this work item back" : "Set back the value this change replaced")
+                    .help(change.field == "deleted" ? "Bring this work item back" : "Revert the change")
+                    // No height in the row: the button is taller than the line, and in the row it
+                    // made the card grow and shift on hover. It still draws, centered on the line.
+                    .frame(height: 0)
                 }
                 Text(TaskDetailView.timestamp(change.at))
                     .font(.caption)
