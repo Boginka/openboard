@@ -1,15 +1,17 @@
 #!/bin/zsh
 # Builds the Rust core, regenerates the Swift bindings, builds the SwiftUI app,
-# and installs ~/Applications/OpenBoard.app. Build output stays outside the repo.
+# and installs ~/Applications/OpenBoard.app. Build output stays outside the repo, except the DMG,
+# which goes to dist/ at the repo root. Runs from anywhere; ./build.sh at the root calls it.
 #
-# Usage: ./build.sh            release build, install
-#        ./build.sh --debug    debug Swift build, install
-#        ./build.sh --open     install, then restart the app
-#        ./build.sh --dmg      install, then write dist/OpenBoard-<version>.dmg
-#        ./build.sh --clean    remove all build output and stop (the installed app and your data stay)
-#        VERSION=1.2.0 ./build.sh --dmg   the version to stamp (the release workflow passes the tag)
+# Usage: mac/build.sh            release build, install
+#        mac/build.sh --debug    debug Swift build, install
+#        mac/build.sh --open     install, then restart the app
+#        mac/build.sh --dmg      install, then write dist/OpenBoard-<version>.dmg
+#        mac/build.sh --clean    remove all build output and stop (the installed app and your data stay)
+#        VERSION=1.2.0 mac/build.sh --dmg   the version to stamp (the release workflow passes the tag)
 set -euo pipefail
 here=${0:A:h}
+root=${here:h}
 cd "$here"
 
 name=OpenBoard
@@ -17,12 +19,13 @@ version=${VERSION:-0.1.0}
 config=release
 [[ " $* " == *" --debug "* ]] && config=debug
 scratch="$HOME/Library/Developer/$name/build"
-rust_lib=core/target/release/libopenboard_core
+rust_lib="$root/core/target/release/libopenboard_core"
+dist="$root/dist"
 
 if [[ " $* " == *" --clean "* ]]; then
   [[ -d /opt/homebrew/opt/rustup/bin ]] && path=(/opt/homebrew/opt/rustup/bin $path)
-  (cd core && cargo clean --quiet)
-  rm -rf "$scratch" dist \
+  (cd "$root/core" && cargo clean --quiet)
+  rm -rf "$scratch" "$dist" \
     Sources/OpenBoardCore/OpenBoardCore.swift Sources/OpenBoardCoreFFI/include/OpenBoardCoreFFI.h
   echo "cleaned"
   exit 0
@@ -41,10 +44,10 @@ generated=$(mktemp -d)
 # Cargo finds core/.cargo/config.toml (the deployment target) and uniffi-bindgen finds
 # core/uniffi.toml only when run from inside core/.
 (
-  cd core
+  cd "$root/core"
   cargo build --release --lib --quiet
   cargo run --release --quiet --bin uniffi-bindgen -- \
-    generate --library "$here/$rust_lib.dylib" --language swift --out-dir "$generated" > /dev/null
+    generate --library "$rust_lib.dylib" --language swift --out-dir "$generated" > /dev/null
 )
 copy_if_changed "$generated/OpenBoardCore.swift" Sources/OpenBoardCore/OpenBoardCore.swift
 copy_if_changed "$generated/OpenBoardCoreFFI.h" Sources/OpenBoardCoreFFI/include/OpenBoardCoreFFI.h
@@ -134,14 +137,14 @@ mkdir -p "${cli_link:h}"
 [[ ":$PATH:" == *":$HOME/.local/bin:"* ]] || echo "note: add ~/.local/bin to PATH to run openboard from anywhere"
 
 if [[ " $* " == *" --dmg "* ]]; then
-  mkdir -p dist
+  mkdir -p "$dist"
   stage=$(mktemp -d)
   cp -R "$app" "$stage/"
   ln -s /Applications "$stage/Applications"
-  dmg="dist/$name-$version.dmg"
+  dmg="$dist/$name-$version.dmg"
   hdiutil create -quiet -volname "$name" -srcfolder "$stage" -ov -format UDZO "$dmg"
   rm -rf "$stage"
-  echo "wrote $dmg ($(du -h "$dmg" | cut -f1))"
+  echo "wrote ${dmg#$root/} ($(du -h "$dmg" | cut -f1))"
 fi
 
 if [[ " $* " == *" --open "* ]]; then

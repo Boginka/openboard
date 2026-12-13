@@ -1,6 +1,6 @@
 # OpenBoard for Windows: feature parity checklist
 
-Audit of the macOS app (`Sources/OpenBoard`, 11k lines of SwiftUI/AppKit), the Rust core (`core/`), the
+Audit of the macOS app (`mac/Sources/OpenBoard`, 11k lines of SwiftUI/AppKit), the Rust core (`core/`), the
 `openboard` command and MCP server, and the build and release tooling. Every row is a behavior the
 Windows app (`windows/`) must have. The right column names where it lives on Windows and how it is
 checked: **R** a Rust test (`cargo test`), **C** a core test (`windows/tests/OpenBoard.Core.Tests`, runs
@@ -220,14 +220,14 @@ Destructive items have no text-editing shortcut (Delete only acts on the board/l
 |---|---|---|---|
 | 18.1 | `APP_STORE` (only in /tmp for tests), `APP_SEED=1`, `APP_SET` | Same variables; test stores must be under `%TEMP%` | U |
 | 18.2 | Seed data (3 projects) | Ported | C, U |
-| 18.3 | `tools/snap.sh` snapshot checks (MODAL, SHORTCUT, SEARCH, NEWPROJECT, PROJECTMENU, PROJECTLIST, PINS, COMMAND, RENAME, HISTORY, CREATE, MARKDOWN, EDIT, DROP, AGENT, ARCHIVE) | `windows/tests/ui/run.ps1` with WinApp CLI (`winapp ui`) + screenshots light/dark | U |
+| 18.3 | `mac/tools/snap.sh` snapshot checks (MODAL, SHORTCUT, SEARCH, NEWPROJECT, PROJECTMENU, PROJECTLIST, PINS, COMMAND, RENAME, HISTORY, CREATE, MARKDOWN, EDIT, DROP, AGENT, ARCHIVE) | `windows/tests/ui/run.ps1` with WinApp CLI (`winapp ui`) + screenshots light/dark | U |
 | 18.4 | Release: DMG on tag | GitHub Actions `release.yml`: self-contained zips (x64, arm64) with app + `openboard.exe`, attached to the release after the DMG job | CI |
 
 ## Not ported, on purpose
 
 - macOS-only mechanics with no Windows counterpart: the AppKit right-click fallback menu
   (`SidebarMenuFallback`, a SwiftUI bug workaround), the traffic-light repositioning, `ApplePersistenceIgnoreState`,
-  the `.icns` gray-box rules, and the memory stress runner (`tools/stress.sh`, measures AppKit/SwiftUI leaks).
+  the `.icns` gray-box rules, and the memory stress runner (`mac/tools/stress.sh`, measures AppKit/SwiftUI leaks).
 - The website (`site/`) is unchanged; it is not part of the app.
 
 ## Native bridge pointer ownership
