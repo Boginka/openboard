@@ -203,7 +203,7 @@ Headline gaps:
 | Export all data to JSON | ✅ ⇧⌘E | ✅ Ctrl+Shift+E | ✅ Ctrl+Shift+E |
 | Export one project | ✅ Project menu | ✅ Project menu | ✅ Project menu |
 | Import with Merge / Replace All | ✅ mode alert, summary alert | ✅ mode dialog, summary dialog | ✅ confirm dialog (merge default); Replace writes a safety backup first; summary in a generic message dialog |
-| Import older export versions (v1–13 + legacy "openagile") | ✅ same core importer | ✅ | ✅ |
+| Import older export versions (v1–13) | ✅ same core importer | ✅ | ✅ |
 | Automatic daily backup, keep newest 14, Back Up Now | ✅ launch check + Data pane | ✅ hourly timer + Data pane button | ◐ startup/hourly check, keeps 14 (pre-import backups count, and one skips that day's automatic backup); no Back Up Now, no on/off setting |
 | Open data file / backups folder in file manager | ✅ "Show in Finder" | ✅ Explorer select/open | ❌ store path shown, no open action |
 
@@ -279,7 +279,7 @@ binary on all three platforms, and the GUIs above simply don't expose them.
 
 `windows/PARITY.md` is materially stale. Claims found wrong in the current code:
 
-1. Export format is **v13** (`transfer.rs`), not v9. Older versions and legacy `openagile` files still import.
+1. Export format is **v13** (`transfer.rs`), not v9. Older versions still import.
 2. Default window size is **1320×840 scaled** to the display (min 800×560); PARITY gives only the macOS 1280×800 and implies Windows matches.
 3. There is **no F11/fullscreen toggle** (PARITY §2.4 Windows column); the app only reacts if the presenter is already fullscreen.
 4. Store errors surface as a closable **InfoBar**, not a ContentDialog (§2.10 wrong).
@@ -297,10 +297,9 @@ binary on all three platforms, and the GUIs above simply don't expose them.
 16. List rows show **all** labels, not 2; double-click opens the edit sheet, it does not rename.
 17. The panel due-date picker has **no Today shortcut** (quick dates exist only in the sheet); it does have a ✕ "No due date" clear button.
 18. Checklist click-toggle and link activation work only in the **unfocused preview surface**; in edit mode they are inert, and tapping preview to edit places the caret at the end.
-19. Previous-name adoption (`core/src/previous.rs`) copies the **whole old `OpenAgile` data folder** once, when no store exists yet (database renamed, backups and any `settings.json` beside it copied as is); there is no key-by-key settings migration like macOS's UserDefaults copy. §16.7's "previous-name settings adopted" sits in the macOS column; the Windows column makes no claim.
-20. "**Every action has a menu item and a shortcut**" is false: 7 menu commands have no shortcut, and all context-menu-only actions have none (§17 wrong).
-21. The store-failure text is "Your data could not be opened.", not "Can't Open Your Data" (cosmetic).
-22. Undocumented but present: swimlanes board, internal item links with blocked chip (Ctrl+L), mouse XButton project switching, `APP_PICK_FILE` test hook, notes-editor undo/redo (Ctrl+Z/Y), the Help menu (Keyboard Shortcuts, Agents guide, About; §17 lists only File, View, Project, Task). (Palette Settings results and the Ctrl+Shift+P alias *are* documented, in §16.8 and §17.) Undocumented and absent: connectors UI, outside links, cycles UI, repository/commit UI, history restore, atomic project-settings save.
+19. "**Every action has a menu item and a shortcut**" is false: 7 menu commands have no shortcut, and all context-menu-only actions have none (§17 wrong).
+20. The store-failure text is "Your data could not be opened.", not "Can't Open Your Data" (cosmetic).
+21. Undocumented but present: swimlanes board, internal item links with blocked chip (Ctrl+L), mouse XButton project switching, `APP_PICK_FILE` test hook, notes-editor undo/redo (Ctrl+Z/Y), the Help menu (Keyboard Shortcuts, Agents guide, About; §17 lists only File, View, Project, Task). (Palette Settings results and the Ctrl+Shift+P alias *are* documented, in §16.8 and §17.) Undocumented and absent: connectors UI, outside links, cycles UI, repository/commit UI, history restore, atomic project-settings save.
 
 ## Appendix C — Platform-only features (no equivalent to compare)
 
