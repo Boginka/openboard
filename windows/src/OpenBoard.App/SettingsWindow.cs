@@ -1,12 +1,14 @@
 using System.Globalization;
 using System.Runtime.InteropServices;
 using Microsoft.UI.Text;
+using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.Win32;
 using OpenBoard.Core;
+using Windows.Graphics;
 using Windows.System;
 using Windows.ApplicationModel.DataTransfer;
 
@@ -24,7 +26,13 @@ public sealed class SettingsWindow : Window
         IsPaneToggleButtonVisible = false,
         OpenPaneLength = 220,
     };
-    private readonly ScrollViewer page = new() { Padding = new Thickness(36, 8, 36, 36) };
+    private readonly ScrollViewer page = new()
+    {
+        Padding = new Thickness(36, 8, 36, 36),
+        HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+        HorizontalScrollMode = ScrollMode.Disabled,
+        HorizontalContentAlignment = HorizontalAlignment.Left,
+    };
     private readonly TextBlock caption = Ui.Caption("Settings");
     private readonly TextBox searchBox = new() { PlaceholderText = "Search settings" };
     private readonly Dictionary<string, Border> settingCards = new();
@@ -43,7 +51,7 @@ public sealed class SettingsWindow : Window
         ExtendsContentIntoTitleBar = true;
         SystemBackdrop = new MicaBackdrop();
         AppIcon.Apply(this, Settings);
-        AppWindow.Resize(new Windows.Graphics.SizeInt32(980, 760));
+        MatchMainWindow();
 
         root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(48) });
         root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
@@ -94,6 +102,7 @@ public sealed class SettingsWindow : Window
                 .Id($"settings-tab-{tab.ToString().ToLowerInvariant()}"));
         }
         navigation.Content = page;
+        page.SizeChanged += (_, _) => FitPageColumn();
         navigation.SelectionChanged += (_, e) =>
         {
             if (e.SelectedItem is NavigationViewItem { Tag: SettingsTab tab })
@@ -132,6 +141,8 @@ public sealed class SettingsWindow : Window
             Settings.Changed -= OnSettingChanged;
         };
     }
+
+    public void MatchMainWindow() => WindowSizing.Match(this, shell);
 
     public void Reveal(SettingsTab tab, string? settingId = null)
     {
@@ -199,7 +210,6 @@ public sealed class SettingsWindow : Window
         }
         var tab = Settings.Choice(SettingKey.SettingsTab, SettingsTab.General);
         var column = Ui.Column(4, Ui.Title(tab.ToString()).Margin(0, 0, 0, 20));
-        column.MaxWidth = 1000;
         foreach (var element in tab switch
         {
             SettingsTab.General => General(),
@@ -212,7 +222,8 @@ public sealed class SettingsWindow : Window
         {
             column.Children.Add(element);
         }
-        page.Content = column;
+        page.Content = AlignPageColumn(column);
+        FitPageColumn();
         if (renderedTab is { } previous && previous != tab)
         {
             page.ChangeView(null, 0, null);
@@ -225,7 +236,6 @@ public sealed class SettingsWindow : Window
     {
         var matches = SettingEntry.Matching(query);
         var column = Ui.Column(6, Ui.Title("Search results").Margin(0, 0, 0, 16));
-        column.MaxWidth = 1000;
         if (matches.Count == 0)
         {
             column.Children.Add(Ui.Text($"No settings match “{query}”.", 14, null, Ui.TextSecondary));
@@ -254,8 +264,29 @@ public sealed class SettingsWindow : Window
                 column.Children.Add(button);
             }
         }
-        page.Content = column;
+        page.Content = AlignPageColumn(column);
+        FitPageColumn();
         page.ChangeView(null, 0, null);
+    }
+
+    private static FrameworkElement AlignPageColumn(StackPanel column)
+    {
+        column.MaxWidth = 1000;
+        column.HorizontalAlignment = HorizontalAlignment.Left;
+        foreach (var child in column.Children.OfType<FrameworkElement>())
+        {
+            child.HorizontalAlignment = HorizontalAlignment.Stretch;
+        }
+        return column;
+    }
+
+    private void FitPageColumn()
+    {
+        if (page.Content is not FrameworkElement column) return;
+        var available = page.ViewportWidth > 0 ? page.ViewportWidth : Math.Max(0, page.ActualWidth - page.Padding.Left - page.Padding.Right);
+        if (available <= 0) return;
+        column.Width = Math.Min(1000, available);
+        column.HorizontalAlignment = HorizontalAlignment.Left;
     }
 
 
@@ -509,6 +540,42 @@ public sealed class SettingsWindow : Window
         settingCards[SettingEntry.AppIcon.Id] = iconCard;
         yield return iconCard;
         yield return Footnote("The title bar and taskbar icon change right away.");
+    }
+}
+
+internal static class WindowSizing
+{
+    private const int UsefulWidth = 980;
+    private const int UsefulHeight = 640;
+
+    public static void Match(Window window, Window owner)
+    {
+        var source = owner.AppWindow;
+        var target = window.AppWindow;
+        var display = DisplayArea.GetFromWindowId(source.Id, DisplayAreaFallback.Nearest).WorkArea;
+        var ownerPresenter = source.Presenter as OverlappedPresenter;
+        var ownerFilled = ownerPresenter is { State: OverlappedPresenterState.Maximized }
+            || source.Presenter.Kind == AppWindowPresenterKind.FullScreen;
+        var scale = owner.Content is FrameworkElement { XamlRoot: { } root } ? root.RasterizationScale : 1;
+        var usefulWidth = Math.Max(1, (int)Math.Round(UsefulWidth * scale));
+        var usefulHeight = Math.Max(1, (int)Math.Round(UsefulHeight * scale));
+        var size = source.Size;
+        var tooSmall = size.Width < usefulWidth || size.Height < usefulHeight;
+        var disproportionate = size.Width * 10 < size.Height * 11 || size.Height * 5 < size.Width;
+
+        if (target.Presenter is not OverlappedPresenter presenter) return;
+        if (ownerFilled || tooSmall || disproportionate)
+        {
+            presenter.Maximize();
+            return;
+        }
+
+        if (presenter.State != OverlappedPresenterState.Restored) presenter.Restore();
+        var width = Math.Clamp(size.Width, usefulWidth, Math.Max(usefulWidth, display.Width));
+        var height = Math.Clamp(size.Height, usefulHeight, Math.Max(usefulHeight, display.Height));
+        var x = Math.Clamp(source.Position.X, display.X, display.X + Math.Max(0, display.Width - width));
+        var y = Math.Clamp(source.Position.Y, display.Y, display.Y + Math.Max(0, display.Height - height));
+        target.MoveAndResize(new RectInt32(x, y, width, height));
     }
 }
 
