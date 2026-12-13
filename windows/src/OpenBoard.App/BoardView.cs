@@ -120,7 +120,7 @@ public sealed class BoardView
         var expandedCount = columns.Count - collapsedCount;
         var room = root.ActualWidth - lanesPanel.Padding.Left - lanesPanel.Padding.Right
             - LaneSpacing * columns.Count - AddLaneWidth - collapsedCount * CollapsedLaneWidth;
-        return Math.Clamp(room / Math.Max(1, expandedCount), MinLaneWidth, MaxLaneWidth);
+        return Math.Clamp(Math.Floor(room / Math.Max(1, expandedCount)), MinLaneWidth, MaxLaneWidth);
     }
 
     private void FitLanes()
@@ -138,6 +138,7 @@ public sealed class BoardView
     {
         if (drag is not null) return;
         doneMotion.Stop();
+        scroll.HorizontalScrollBarVisibility = ScrollBarVisibility.Auto;
         var previousWidths = new Dictionary<string, double>(StringComparer.Ordinal);
         foreach (var (id, view) in laneViews)
         {
@@ -207,8 +208,9 @@ public sealed class BoardView
     private void StartDoneTransition(DoneDisplay from, DoneDisplay to, IReadOnlyList<Lane> columns, double targetExpandedWidth,
         SwimlaneGroup swimlanes, IReadOnlyDictionary<string, double> previousWidths, double startScrollX)
     {
-        var response = to == DoneDisplay.Expanded ? 0.34 : 0.31;
-        const double damping = 0.84;
+        var response = to == DoneDisplay.Expanded ? 0.32 : 0.30;
+        const double damping = 0.86;
+        scroll.HorizontalScrollBarVisibility = ScrollBarVisibility.Hidden;
         if (swimlanes != SwimlaneGroup.None)
         {
             var headerSteps = swimlaneHeaderColumns.Select(item =>
@@ -237,7 +239,11 @@ public sealed class BoardView
                 {
                     step.Cell.Width = Math.Max(0, step.Start + (step.End - step.Start) * p);
                 }
-            }, FitLanes, response, damping);
+            }, () =>
+            {
+                scroll.HorizontalScrollBarVisibility = ScrollBarVisibility.Auto;
+                FitLanes();
+            }, response, damping);
             return;
         }
 
@@ -373,6 +379,7 @@ public sealed class BoardView
                     cf.LockedContent.HorizontalAlignment = HorizontalAlignment.Stretch;
                 }
             }
+            scroll.HorizontalScrollBarVisibility = ScrollBarVisibility.Auto;
             FitLanes();
         }, response, damping);
     }
@@ -1155,6 +1162,7 @@ public sealed class BoardView
         if (doneMotion.IsRunning)
         {
             doneMotion.Stop();
+            scroll.HorizontalScrollBarVisibility = ScrollBarVisibility.Auto;
             FitLanes();
         }
         var point = e.GetCurrentPoint(card);
