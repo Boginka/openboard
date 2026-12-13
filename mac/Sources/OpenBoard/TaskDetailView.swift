@@ -61,6 +61,11 @@ struct TaskPanel: View {
         .frame(maxHeight: .infinity, alignment: .top)
         .environment(\.colorScheme, model.spaceScheme(tint: tint) ?? systemScheme)
         .onExitCommand { model.selectedTaskID = nil }
+        #if TEST_TOOLS
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("OpenBoardTestSelectHistoryTab"))) { _ in
+            tab = .history
+        }
+        #endif
     }
 }
 
