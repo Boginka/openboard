@@ -9,6 +9,7 @@
 #        mac/build.sh --dmg      install, then write dist/OpenBoard-<version>.dmg
 #        mac/build.sh --clean    remove all build output and stop (the installed app and your data stay)
 #        VERSION=1.2.0 mac/build.sh --dmg   the version to stamp (the release workflow passes the tag)
+#        SIGN_IDENTITY=- mac/build.sh      sign ad hoc (see the codesign step for the default)
 set -euo pipefail
 here=${0:A:h}
 root=${here:h}
@@ -127,8 +128,17 @@ mkdir -p "$app/Contents/Helpers"
 ln -s "../MacOS/$name" "$app/Contents/Helpers/openboard"
 sed -e "s/__VERSION__/$version/" -e "s/__BUILD__/$(date +%Y%m%d%H%M)/" -e "s/__ICON__/$icon_style/" -e "s/__ICON_LOOK__/$icon_look/" Info.plist.in > "$app/Contents/Info.plist"
 xattr -cr "$app"
-# Ad hoc unless SIGN_IDENTITY names a certificate: fine for this Mac and for sharing a DMG with friends.
-codesign --force --sign "${SIGN_IDENTITY:--}" "$app" 2>&1 | grep -v "replacing existing signature" || true
+# The Keychain remembers "Always Allow" for the app's signature. An ad hoc one is a hash of the
+# binary and changes with every build, so local builds sign with this Mac's Apple Development
+# certificate when it has one (a free Apple ID gets one): its signature stays the same from build to
+# build. SIGN_IDENTITY names another certificate, or `-` for ad hoc. Shipped builds (--dmg) stay ad
+# hoc unless SIGN_IDENTITY says otherwise, so no personal certificate ends up in a DMG.
+identity=${SIGN_IDENTITY:-}
+if [[ -z $identity && " $* " != *" --dmg "* ]]; then
+  identity=$(security find-identity -v -p codesigning 2>/dev/null \
+    | sed -n 's/^ *[0-9]*) \([0-9A-F]\{40\}\) "Apple Development: .*"$/\1/p' | head -1)
+fi
+codesign --force --sign "${identity:--}" "$app" 2>&1 | grep -v "replacing existing signature" || true
 echo "installed $app ($(du -sh "$app" | cut -f1))"
 # A link on PATH so any shell or agent can run `openboard`.
 cli_link="$HOME/.local/bin/openboard"
