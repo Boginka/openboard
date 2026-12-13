@@ -211,21 +211,17 @@ impl Connectors {
         // Settings the new version no longer has go; their secrets too.
         let manifest = &proposal.manifest;
         saved.settings.retain(|key, _| manifest.field(key, false).is_some());
-        for key in saved.secrets.clone() {
-            if manifest.field(&key, false).is_none_or(|field| field.kind != FieldKind::Secret) {
-                self.secrets.delete(&id, &key)?;
-                saved.secrets.retain(|other| *other != key);
-            }
-        }
+        let gone = |key: &String, project: bool| {
+            manifest.field(key, project).is_none_or(|field| field.kind != FieldKind::Secret)
+        };
+        let mut stale: Vec<String> = saved.secrets.iter().filter(|key| gone(key, false)).cloned().collect();
+        saved.secrets.retain(|key| !gone(key, false));
         for (project, chosen) in &mut saved.projects {
             chosen.settings.retain(|key, _| manifest.field(key, true).is_some());
-            for key in chosen.secrets.clone() {
-                if manifest.field(&key, true).is_none_or(|field| field.kind != FieldKind::Secret) {
-                    self.secrets.delete(&id, &format!("{project}/{key}"))?;
-                    chosen.secrets.retain(|other| *other != key);
-                }
-            }
+            stale.extend(chosen.secrets.iter().filter(|key| gone(key, true)).map(|key| format!("{project}/{key}")));
+            chosen.secrets.retain(|key| !gone(key, true));
         }
+        self.secrets.delete_many(&id, &stale)?;
         self.save(&id, &saved)?;
         self.get(&id)
     }
@@ -233,14 +229,7 @@ impl Connectors {
     /// Removes a connector, what the person chose for it, and its secrets.
     pub fn remove(&self, id: &str) -> Result<(), CoreError> {
         let installed = self.get(id)?;
-        for key in &installed.saved.secrets {
-            self.secrets.delete(id, key)?;
-        }
-        for (project, chosen) in &installed.saved.projects {
-            for key in &chosen.secrets {
-                self.secrets.delete(id, &format!("{project}/{key}"))?;
-            }
-        }
+        self.secrets.delete_many(id, &all_accounts(&installed.saved))?;
         std::fs::remove_dir_all(&installed.folder)?;
         Ok(())
     }
@@ -353,6 +342,8 @@ impl Connectors {
         projects: &[(String, String)],
     ) -> Result<(Value, Vec<String>), CoreError> {
         let id = &installed.manifest.id;
+        // One read of the shared item for all of them.
+        let mut stored = self.secrets.get_many(id, &all_accounts(&installed.saved))?;
         let mut secret_values = Vec::new();
         let mut reveal =
             |settings: &Map<String, Value>, secrets: &[String], prefix: &str, fields: &[manifest::Field]| {
@@ -364,7 +355,7 @@ impl Connectors {
                 }
                 all.extend(settings.clone());
                 for key in secrets {
-                    if let Some(value) = self.secrets.get(id, &format!("{prefix}{key}"))? {
+                    if let Some(value) = stored.remove(&format!("{prefix}{key}")) {
                         secret_values.push(value.clone());
                         all.insert(key.clone(), Value::String(value));
                     }
@@ -388,6 +379,15 @@ impl Connectors {
         let input = json!({ "contract": manifest::CONTRACT, "settings": settings, "projects": listed });
         Ok((input, secret_values))
     }
+}
+
+/// The accounts of every secret saved for a connector: its own, and `project/key` per project.
+fn all_accounts(saved: &Saved) -> Vec<String> {
+    let mut accounts = saved.secrets.clone();
+    for (project, chosen) in &saved.projects {
+        accounts.extend(chosen.secrets.iter().map(|key| format!("{project}/{key}")));
+    }
+    accounts
 }
 
 /// Required settings still missing, for the connector and each project it's on for.
