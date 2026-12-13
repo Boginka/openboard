@@ -34,6 +34,7 @@ struct SettingsView: View {
             }
         }
         .background(FixedSidebar())
+        .background(SettingsWindowSetup())
         .searchable(text: $query, placement: .sidebar, prompt: "Search")
         .searchFocused($isSearchFocused)
         .onSubmit(of: .search) { selection = results.first?.id }
@@ -44,8 +45,17 @@ struct SettingsView: View {
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
         }
-        .frame(width: 720)
-        .frame(minHeight: 380)
+        .background {
+            // Esc clears a search first, then closes the window.
+            Button("Close Settings") {
+                if query.isEmpty { NSApp.keyWindow?.performClose(nil) } else { query = "" }
+            }
+            .keyboardShortcut(.cancelAction)
+            .opacity(0)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
+        .frame(minWidth: 720, idealWidth: 880, maxWidth: .infinity, minHeight: 380, idealHeight: 700, maxHeight: .infinity)
         .environment(\.revealedSetting, revealed)
         .onAppear { selection = SettingEntry.paneID(tab) }
         .onChange(of: selection) { open(selection) }
