@@ -113,6 +113,12 @@ impl Connectors {
             return Connectors::at(PathBuf::from(root));
         }
         let name = if cfg!(any(target_os = "macos", windows)) { "Connectors" } else { "connectors" };
+        if is_in_memory(store_path) {
+            // No file for a connector to open, so no folder of its own either: never the working one.
+            return Connectors::at(
+                std::env::temp_dir().join(format!("openboard-in-memory-{}", std::process::id())).join(name),
+            );
+        }
         let parent = Path::new(store_path).parent().map(Path::to_path_buf).unwrap_or_default();
         Connectors::at(parent.join(name))
     }
@@ -542,6 +548,12 @@ pub fn next_run(installed: &Installed) -> Option<i64> {
         None if schedule.is_cron() => schedule.next_after(now),
         None => Some(now),
     }
+}
+
+/// A store with no file (tests): connectors, which open the store by its path, can't run on it.
+pub fn is_in_memory(store_path: &str) -> bool {
+    let path = store_path.trim();
+    path.is_empty() || path == crate::store::IN_MEMORY
 }
 
 #[cfg(test)]
