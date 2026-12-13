@@ -28,8 +28,8 @@ public sealed class MainWindow : Window
 
     private readonly MenuBar menuBar = new();
     private readonly Grid titleBar = new() { Height = 48 };
-    // Bold, like the Linux wordmark, so it doesn't read as another menu. Same weight in both themes.
-    private readonly TextBlock titleBarName = Ui.Text("OpenBoard", 14, FontWeights.Bold).Margin(0, 0, 12, 0);
+    // SemiBold, so the wordmark doesn't read as another menu and still matches the rest of the Windows UI. Same weight in both themes.
+    private readonly TextBlock titleBarName = Ui.Text("OpenBoard", 14, FontWeights.SemiBold).Margin(0, 0, 12, 0);
     private readonly Grid body = new();
     private readonly ColumnDefinition sidebarColumn = new();
     private readonly Canvas sidebarHost = new() { HorizontalAlignment = HorizontalAlignment.Left };
