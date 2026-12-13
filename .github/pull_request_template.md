@@ -49,3 +49,4 @@ Recording:
 - [ ] New action: a menu item and a keyboard shortcut (`AppCommands.swift` on Mac, `Commands.cs` on Windows).
 - [ ] UI change: looked at it in light and dark (`mac/tools/snap.sh` on Mac).
 - [ ] `openboard` command or MCP tools changed: the guide part of `AGENTS.md` is updated.
+- [ ] Feature added, finished, changed, or removed in an app: its row in `FEATURE_PARITY.md` is updated (✅, ◐ with what's missing, or ❌), and the Summary counts with it.
