@@ -163,6 +163,27 @@ impl FromSql for LinkKind {
     }
 }
 
+/// A work item tied to an item outside OpenBoard by a connector: a GitHub issue, a Linear ticket.
+/// A task has at most one per connector, and an outside item belongs to one task. `agreed` is what
+/// both sides last agreed on (a JSON object the connector writes), so a two-way connector can tell
+/// which side changed a field since.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+pub struct OutsideLink {
+    pub id: String,
+    pub task_id: String,
+    /// The connector's name, like `github`: letters, digits, `.`, `-`, `_`.
+    pub connector: String,
+    /// The item's id over there, like `owner/repo#24`.
+    pub outside_id: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub agreed: String,
+    pub created_at: i64,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
 /// A link from a work item to another work item (`blocks`, `relates`) or to an evidence URL/path (`evidence`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
 pub struct ItemLink {
@@ -328,6 +349,14 @@ pub struct TaskChange {
     pub new_value: String,
     #[serde(default)]
     pub actor: String,
+    /// Empty for an edit made on this device. For one from another device or a connector:
+    /// `applied`, `older` (kept, not applied: a newer edit won), `refused` (it broke a rule), or
+    /// `renumbered`.
+    #[serde(default)]
+    pub outcome: String,
+    /// This entry's number in this store, for restoring it (`t<seq>`). Export files leave it out.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub seq: i64,
 }
 
 /// Everything a project starts with, from the New Project form in the sidebar.
@@ -655,6 +684,10 @@ pub(crate) fn validate_commit_metadata(id: Option<&str>, date: Option<&str>) -> 
         }
         _ => Err(CoreError::invalid("A commit hash and its Git timestamp must be stored together.")),
     }
+}
+
+fn is_zero(value: &i64) -> bool {
+    *value == 0
 }
 
 pub(crate) fn validate_date(value: &str) -> Result<(), CoreError> {

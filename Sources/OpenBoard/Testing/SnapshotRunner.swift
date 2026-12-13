@@ -6,7 +6,7 @@ import OpenBoardCore
 /// With `APP_SNAPSHOT=<folder>`, photographs every page in light and dark mode, then quits.
 enum SnapshotRunner {
     /// Checks that found a problem. A run with any exits with status 1, so `tools/snap.sh` fails.
-    private static var failures = 0
+    static var failures = 0
     static func runIfRequested(model: AppModel) async {
         guard let folder = ProcessInfo.processInfo.environment["APP_SNAPSHOT"] else { return }
         guard let store = ProcessInfo.processInfo.environment["APP_STORE"], Launch.isTemporary(store) else {
@@ -29,6 +29,15 @@ enum SnapshotRunner {
 
         try? await Task.sleep(for: .milliseconds(300))
         logLights(window, "at launch")
+        if ProcessInfo.processInfo.environment["APP_DRAG_DROP_TEST"] == "1" {
+            await checkDrops(model: model, window: window, output: output)
+            NSApp.terminate(nil)
+            return
+        }
+        if ProcessInfo.processInfo.environment["APP_DRAG_RETURN_TEST"] == "1" {
+            await checkDragReturn(model: model, window: window, output: output)
+            return
+        }
         if ProcessInfo.processInfo.environment["APP_DRAG_RELEASE_TEST"] == "1" {
             await checkNativeDragRelease(model: model, window: window, output: output)
             return
@@ -99,6 +108,7 @@ enum SnapshotRunner {
         await checkOpenInSheet(model: model, window: window, output: output)
         await checkSavedLongNotes(model: model, window: window)
 
+        await setUpConnectors(model: model, window: window, output: output)
         if let project = model.projects.first {
             model.destination = .project(project.id)
             model.projectTab = .workItems
@@ -628,7 +638,7 @@ enum SnapshotRunner {
         settings.setContentSize(size)
     }
 
-    private static func views<View: NSView>(in root: NSView?, of type: View.Type) -> [View] {
+    static func views<View: NSView>(in root: NSView?, of type: View.Type) -> [View] {
         guard let root else { return [] }
         return ((root as? View).map { [$0] } ?? []) + root.subviews.flatMap { views(in: $0, of: type) }
     }
@@ -1106,6 +1116,80 @@ enum SnapshotRunner {
             + "gap \(gap.map { String(format: "%.2f", $0) } ?? "-") pt, lane \(lane?.name ?? "-"), still dragging: \(model.dragging != nil)")
     }
 
+    /// Controller-driven layout regression; native gesture lifetime is checked separately.
+    private static func checkDragReturn(model: AppModel, window: NSWindow, output: URL) async {
+        func require(_ condition: @autoclosure () -> Bool, _ message: String) {
+            guard condition() else { log("RETURN FAIL: \(message)"); exit(1) }
+        }
+        do {
+            for onlyCard in [false, true] {
+                // Own every fixture. Never delete tasks from a pre-existing lane.
+                let project = try model.store.createProject(name: "Drag return fixture")
+                let lanes = try model.store.lanes(projectId: project.id)
+                guard let source = lanes.first(where: { $0.status == .todo }),
+                      let other = lanes.first(where: { $0.status == .doing }) else {
+                    log("RETURN FAIL: fixture lanes missing"); exit(1)
+                }
+                if !onlyCard { _ = try model.store.createTask(laneId: source.id, title: "First card", atTop: false) }
+                let task = try model.store.createTask(laneId: source.id, title: "Returning card", atTop: false)
+                _ = try model.store.createTask(laneId: other.id, title: "Other lane card", atTop: false)
+                model.reload()
+                model.destination = .project(project.id)
+                model.projectTab = .workItems
+                model.clearFilters()
+                try await Task.sleep(for: .milliseconds(600))
+                require(model.tasks(in: source).count == (onlyCard ? 1 : 2), "wrong fixture card count")
+                let drag = model.boardDrag
+                for pause in [40, 200, 400] {
+                    guard let frame = drag.geometry.cards[task.id], let viewport = drag.geometry.viewports[other.id] else {
+                        log("RETURN FAIL: source card or destination viewport missing"); exit(1)
+                    }
+                    let start = CGPoint(x: frame.midX, y: frame.midY)
+                    let away = CGPoint(x: viewport.midX, y: max(viewport.minY + 80, start.y))
+                    drag.update(task, location: CGPoint(x: start.x + 12, y: start.y), start: start, model: model)
+                    try await Task.sleep(for: .milliseconds(80))
+                    for _ in 0..<3 {
+                        drag.update(task, location: away, start: start, model: model)
+                        require(model.dragging?.target?.laneID == other.id, "never targeted other lane")
+                        try await Task.sleep(for: .milliseconds(pause))
+                        drag.update(task, location: start, start: start, model: model)
+                        try await Task.sleep(for: .milliseconds(pause))
+                    }
+                    let expectedSlot = onlyCard ? 0 : 1
+                    require(model.dragging?.target == DropTarget(laneID: source.id, slot: expectedSlot), "not returning to final slot")
+                    require(drag.geometry.placeholders[source.id]?.slot == expectedSlot, "return placeholder not measured")
+                    let commits = drag.testCommittedDrops
+                    drag.testLandingOrigin = nil
+                    drag.end(task, model: model)
+                    try await Task.sleep(for: .milliseconds(800))
+                    let saved = try model.store.tasks(projectId: project.id).filter { $0.laneId == source.id && $0.archivedAt == nil }
+                    require(drag.testCommittedDrops == commits + 1, "drop was cancelled or write failed")
+                    require(model.errorMessage == nil, "store reported an error")
+                    require(saved.count == (onlyCard ? 1 : 2) && saved.last?.id == task.id, "persisted count/order mismatch")
+                    require(model.dragging == nil && drag.pointer.task == nil, "drag did not finish")
+                    guard let landing = drag.testLandingOrigin, let landed = drag.geometry.cards[task.id]?.origin else {
+                        log("RETURN FAIL: missing landing geometry"); exit(1)
+                    }
+                    let gap = hypot(landing.x - landed.x, landing.y - landed.y)
+                    log("RETURN only=\(onlyCard) pause=\(pause) measured=true visited=true slot=\(expectedSlot) committed=true cleared=true gap=\(String(format: "%.2f", gap)) pt")
+                    require(gap <= 1, "landing gap exceeds 1 pt")
+                }
+                if onlyCard {
+                    for (mode, appearance) in modes {
+                        NSApp.appearance = NSAppearance(named: appearance)
+                        try await Task.sleep(for: .milliseconds(300))
+                        capture(window, to: output.appending(path: "return-\(mode).png"))
+                    }
+                }
+            }
+            log("RETURN PASS: all six layout round trips")
+            exit(0)
+        } catch {
+            log("RETURN FAIL: \(error)")
+            exit(1)
+        }
+    }
+
     /// Exercise actual mouse delivery: controller-only tests cannot detect a recycled gesture owner.
     private static func checkNativeDragRelease(model: AppModel, window: NSWindow, output: URL) async {
         guard let project = model.projects.first else { exit(1) }
@@ -1212,7 +1296,7 @@ enum SnapshotRunner {
         guard down > 1, up >= 0, up < down, model.dragging == nil else { exit(1) }
     }
 
-    private static let modes: [(String, NSAppearance.Name)] = [("light", .aqua), ("dark", .darkAqua)]
+    static let modes: [(String, NSAppearance.Name)] = [("light", .aqua), ("dark", .darkAqua)]
 
     private struct SnapshotPage {
         let name: String
@@ -1345,7 +1429,7 @@ enum SnapshotRunner {
         model.tasks.first { $0.status == .doing } ?? model.tasks.first
     }
 
-    private static func capture(_ window: NSWindow, to url: URL) {
+    static func capture(_ window: NSWindow, to url: URL) {
         guard let view = window.contentView?.superview ?? window.contentView,
               let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds)
         else { return }
@@ -1371,7 +1455,7 @@ enum SnapshotRunner {
         log("WINDOW \(step): close button center x \(Int(frame.midX)) y \(Int(height - frame.midY)) from the top left, hidden \(close.isHidden), toolbar \(window.toolbar != nil) style \(window.toolbarStyle.rawValue) restorable \(window.isRestorable)")
     }
 
-    private static func log(_ line: String) {
+    static func log(_ line: String) {
         FileHandle.standardError.write(Data((line + "\n").utf8))
     }
 }

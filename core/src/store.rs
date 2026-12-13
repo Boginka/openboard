@@ -1,15 +1,16 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use rusqlite::{Connection, TransactionBehavior};
+use serde_json::json;
 
 use crate::db;
 use crate::error::CoreError;
 use crate::model::{
-    AgentSession, Cycle, ItemLink, Lane, LinkKind, Module, NewProject, PROJECT_COLORS, Pin, PinKind, Priority, Project,
-    TaskChange, TaskItem, TaskKind, TaskLabel, TaskStatus, normalize_agent, normalize_claim_key, normalized_key,
-    normalized_theme_colors, required_text, suggested_key, validate_cycle_dates, validate_date,
+    AgentSession, Cycle, ItemLink, Lane, LinkKind, Module, NewProject, OutsideLink, PROJECT_COLORS, Pin, PinKind,
+    Priority, Project, TaskChange, TaskItem, TaskKind, TaskLabel, TaskStatus, normalize_agent, normalize_claim_key,
+    normalized_key, normalized_theme_colors, required_text, suggested_key, validate_cycle_dates, validate_date,
 };
 use crate::search::{SearchIndex, SearchResults};
 use crate::transfer::{self, ImportMode, ImportSummary};
@@ -58,7 +59,7 @@ impl ProjectStore {
         let name = required_text(&draft.name, "Project name")?;
         let theme_colors = normalized_theme_colors(&draft.theme_colors)?;
         let mut connection = self.connection();
-        let transaction = connection.transaction()?;
+        let transaction = db::write(&mut connection)?;
         let id = db::new_id();
         let key = if draft.key.trim().is_empty() {
             db::unique_key(&transaction, &suggested_key(&name), &id)?
@@ -130,7 +131,7 @@ impl ProjectStore {
     ) -> Result<Project, CoreError> {
         let repository = repository_path(repository)?;
         let mut connection = self.connection();
-        let transaction = connection.transaction()?;
+        let transaction = db::write(&mut connection)?;
         let saved = updated_project(&transaction, project)?;
         for label in labels {
             if db::label(&transaction, &label.id)?.project_id != saved.id {
@@ -150,7 +151,7 @@ impl ProjectStore {
     /// their place after them.
     pub fn move_project(&self, id: String, index: u32) -> Result<Vec<Project>, CoreError> {
         let mut connection = self.connection();
-        let transaction = connection.transaction()?;
+        let transaction = db::write(&mut connection)?;
         let project = db::project(&transaction, &id)?;
         if project.archived {
             return Err(CoreError::invalid("Archived projects are not in the sidebar."));
@@ -180,7 +181,7 @@ impl ProjectStore {
     }
 
     pub fn delete_label(&self, id: String) -> Result<(), CoreError> {
-        let deleted = self.connection().execute("DELETE FROM label WHERE id = ?1", [&id])?;
+        let deleted = db::delete_row(&self.connection(), "label", &id)?;
         if deleted == 0 {
             return Err(CoreError::not_found(&id));
         }
@@ -190,7 +191,7 @@ impl ProjectStore {
     /// Replaces the task's labels. Every label must belong to the task's project.
     pub fn set_task_labels(&self, task_id: String, label_ids: Vec<String>) -> Result<TaskItem, CoreError> {
         let mut connection = self.connection();
-        let transaction = connection.transaction()?;
+        let transaction = db::write(&mut connection)?;
         let task = db::task(&transaction, &task_id)?;
         for label_id in &label_ids {
             if db::label(&transaction, label_id)?.project_id != task.project_id {
@@ -209,7 +210,19 @@ impl ProjectStore {
         };
         let (before, after) = (names(&task.label_ids)?, names(&updated.label_ids)?);
         if before != after {
-            record(&transaction, &task_id, "labels", &before, &after, &self.current_actor())?;
+            let ids = |ids: &[String]| {
+                let mut ids = ids.to_vec();
+                ids.sort();
+                serde_json::json!(ids)
+            };
+            record_raw(
+                &transaction,
+                &task_id,
+                "labels",
+                (&before, ids(&task.label_ids)),
+                (&after, ids(&updated.label_ids)),
+                &self.current_actor(),
+            )?;
         }
         transaction.commit()?;
         Ok(updated)
@@ -223,7 +236,7 @@ impl ProjectStore {
     }
 
     pub fn delete_project(&self, id: String) -> Result<(), CoreError> {
-        let deleted = self.connection().execute("DELETE FROM project WHERE id = ?1", [&id])?;
+        let deleted = db::delete_row(&self.connection(), "project", &id)?;
         if deleted == 0 {
             return Err(CoreError::not_found(&id));
         }
@@ -242,7 +255,7 @@ impl ProjectStore {
             return Err(CoreError::invalid("A project has a single backlog."));
         }
         let mut connection = self.connection();
-        let transaction = connection.transaction()?;
+        let transaction = db::write(&mut connection)?;
         if !db::project_exists(&transaction, &project_id)? {
             return Err(CoreError::not_found(&project_id));
         }
@@ -272,7 +285,7 @@ impl ProjectStore {
     /// Changes what a lane means (To Do, In Progress, Done) and updates every task in it.
     pub fn set_lane_status(&self, id: String, status: TaskStatus) -> Result<Lane, CoreError> {
         let mut connection = self.connection();
-        let transaction = connection.transaction()?;
+        let transaction = db::write(&mut connection)?;
         let lane = db::lane(&transaction, &id)?;
         if lane.status == TaskStatus::Backlog || status == TaskStatus::Backlog {
             return Err(CoreError::invalid(
@@ -294,7 +307,7 @@ impl ProjectStore {
     /// Moves a board lane to `index` among the board lanes (the backlog is not counted).
     pub fn move_lane(&self, id: String, index: u32) -> Result<Vec<Lane>, CoreError> {
         let mut connection = self.connection();
-        let transaction = connection.transaction()?;
+        let transaction = db::write(&mut connection)?;
         let lane = db::lane(&transaction, &id)?;
         if lane.status == TaskStatus::Backlog {
             return Err(CoreError::invalid("The backlog is not on the board."));
@@ -316,7 +329,7 @@ impl ProjectStore {
         let mut connection = self.connection();
         // Read the lanes and their tasks inside the transaction, so a task an agent moves into this
         // lane meanwhile moves out with the rest instead of going with the lane.
-        let transaction = connection.transaction()?;
+        let transaction = db::write(&mut connection)?;
         let lane = db::lane(&transaction, &id)?;
         if lane.status == TaskStatus::Backlog {
             return Err(CoreError::invalid("The backlog can't be deleted."));
@@ -334,11 +347,12 @@ impl ProjectStore {
             let moved = TaskItem { lane_id: target.id.clone(), ..task }.with_status(target.status);
             db::upsert_task(&transaction, &moved)?;
             let actor = self.current_actor();
-            record(&transaction, task_id, "status", &lane.name, &target.name, &actor)?;
+            let (from, to) = ((lane.name.as_str(), json!(lane.id)), (target.name.as_str(), json!(target.id)));
+            record_raw(&transaction, task_id, "status", from, to, &actor)?;
             end_claim_if_finished(&transaction, &moved, &actor)?;
         }
         db::set_task_order(&transaction, &order)?;
-        transaction.execute("DELETE FROM lane WHERE id = ?1", [&lane.id])?;
+        db::delete_row(&transaction, "lane", &lane.id)?;
         transaction.commit()?;
         Ok(())
     }
@@ -382,7 +396,7 @@ impl ProjectStore {
     pub fn create_task(&self, lane_id: String, title: String, at_top: bool) -> Result<TaskItem, CoreError> {
         let title = required_text(&title, "Task title")?;
         let mut connection = self.connection();
-        let transaction = connection.transaction()?;
+        let transaction = db::write(&mut connection)?;
         let lane = db::lane(&transaction, &lane_id)?;
         let mut order = db::task_ids_in_lane(&transaction, &lane.id)?;
         let task = TaskItem {
@@ -434,7 +448,7 @@ impl ProjectStore {
     /// the board, the command) to a field this editor didn't touch stays.
     pub fn update_task_from(&self, base: TaskItem, edited: TaskItem) -> Result<TaskItem, CoreError> {
         let mut handle = self.connection();
-        let transaction = handle.transaction()?;
+        let transaction = db::write(&mut handle)?;
         let saved = db::task(&transaction, &edited.id)?;
         // A commit id and its timestamp travel together: the editor linked another commit or it didn't.
         let commit_changed = edited.commit_id != base.commit_id || edited.commit_date != base.commit_date;
@@ -515,7 +529,7 @@ impl ProjectStore {
 
     /// Deletes the cycle; its tasks stay and leave the cycle.
     pub fn delete_cycle(&self, id: String) -> Result<(), CoreError> {
-        let deleted = self.connection().execute("DELETE FROM cycle WHERE id = ?1", [&id])?;
+        let deleted = db::delete_row(&self.connection(), "cycle", &id)?;
         if deleted == 0 {
             return Err(CoreError::not_found(&id));
         }
@@ -555,7 +569,7 @@ impl ProjectStore {
 
     /// Deletes the module; its tasks stay and leave the module.
     pub fn delete_module(&self, id: String) -> Result<(), CoreError> {
-        let deleted = self.connection().execute("DELETE FROM module WHERE id = ?1", [&id])?;
+        let deleted = db::delete_row(&self.connection(), "module", &id)?;
         if deleted == 0 {
             return Err(CoreError::not_found(&id));
         }
@@ -565,7 +579,7 @@ impl ProjectStore {
     /// Puts the task at `index` in `lane_id` (counted without the task itself); its status follows the lane.
     pub fn move_task(&self, id: String, lane_id: String, index: u32) -> Result<TaskItem, CoreError> {
         let mut connection = self.connection();
-        let transaction = connection.transaction()?;
+        let transaction = db::write(&mut connection)?;
         let moved = move_task(&transaction, &id, &lane_id, index, &self.current_actor())?;
         transaction.commit()?;
         Ok(moved)
@@ -574,7 +588,7 @@ impl ProjectStore {
     /// Moves the task to the top of the first lane with `status` in its project.
     pub fn set_task_status(&self, id: String, status: TaskStatus) -> Result<TaskItem, CoreError> {
         let mut connection = self.connection();
-        let transaction = connection.transaction()?;
+        let transaction = db::write(&mut connection)?;
         let task = db::task(&transaction, &id)?;
         let actor = self.current_actor();
         if task.status == status {
@@ -591,7 +605,7 @@ impl ProjectStore {
     }
 
     pub fn delete_task(&self, id: String) -> Result<(), CoreError> {
-        let deleted = self.connection().execute("DELETE FROM task WHERE id = ?1", [&id])?;
+        let deleted = db::delete_row(&self.connection(), "task", &id)?;
         if deleted == 0 {
             return Err(CoreError::not_found(&id));
         }
@@ -606,7 +620,7 @@ impl ProjectStore {
     /// Pins a task, cycle, or module to the end of its project's pins. Pinning twice keeps one pin.
     pub fn pin_item(&self, kind: PinKind, item_id: String) -> Result<Pin, CoreError> {
         let mut connection = self.connection();
-        let transaction = connection.transaction()?;
+        let transaction = db::write(&mut connection)?;
         if let Some(pin) = db::pin_for_item(&transaction, kind, &item_id)? {
             return Ok(pin);
         }
@@ -627,7 +641,7 @@ impl ProjectStore {
     /// Moves a pin to `index` among its project's pins and returns them in the new order.
     pub fn move_pin(&self, id: String, index: u32) -> Result<Vec<Pin>, CoreError> {
         let mut connection = self.connection();
-        let transaction = connection.transaction()?;
+        let transaction = db::write(&mut connection)?;
         let all = db::pins(&transaction, None)?;
         let pin = all.iter().find(|pin| pin.id == id).cloned().ok_or_else(|| CoreError::not_found(&id))?;
         let mut order: Vec<String> = all
@@ -646,7 +660,7 @@ impl ProjectStore {
     /// stays and notes the archive.
     pub fn archive_task(&self, id: String) -> Result<TaskItem, CoreError> {
         let mut connection = self.connection();
-        let transaction = connection.transaction()?;
+        let transaction = db::write(&mut connection)?;
         let task = db::task(&transaction, &id)?;
         if task.archived_at.is_some() {
             return Ok(task);
@@ -665,7 +679,7 @@ impl ProjectStore {
     /// Puts an archived task back on the board, in the lane it left.
     pub fn restore_task(&self, id: String) -> Result<TaskItem, CoreError> {
         let mut connection = self.connection();
-        let transaction = connection.transaction()?;
+        let transaction = db::write(&mut connection)?;
         let task = db::task(&transaction, &id)?;
         if task.archived_at.is_none() {
             return Ok(task);
@@ -701,7 +715,7 @@ impl ProjectStore {
         let agent = normalize_agent(&agent)?;
         let claim = claim.map(|key| normalize_claim_key(&key)).transpose()?;
         let mut connection = self.connection();
-        let transaction = connection.transaction()?;
+        let transaction = db::write(&mut connection)?;
         let task = db::task(&transaction, &id)?;
         let name = task_name(&transaction, &task);
         if task.archived_at.is_some() {
@@ -751,7 +765,7 @@ impl ProjectStore {
         let agent = agent.map(|agent| normalize_agent(&agent)).transpose()?;
         let claim = claim.map(|key| normalize_claim_key(&key)).transpose()?;
         let mut connection = self.connection();
-        let transaction = connection.transaction()?;
+        let transaction = db::write(&mut connection)?;
         let task = db::task(&transaction, &id)?;
         if !task.agent_session.holds() {
             return Ok(task);
@@ -778,7 +792,7 @@ impl ProjectStore {
         let agent = agent.map(|agent| normalize_agent(&agent)).transpose()?;
         let claim = claim.map(|key| normalize_claim_key(&key)).transpose()?;
         let mut connection = self.connection();
-        let transaction = connection.transaction()?;
+        let transaction = db::write(&mut connection)?;
         let task = db::task(&transaction, &id)?;
         if !task.agent_session.holds() {
             let name = task_name(&transaction, &task);
@@ -810,6 +824,13 @@ impl ProjectStore {
         db::task_changes(&self.connection(), Some(&task_id))
     }
 
+    /// Brings back the value a History entry set, as a new edit here: `t<seq>` for a task's entry
+    /// (`TaskChange::seq`), `e<seq>` for one of a project, lane, label, cycle, module, or pin. It gets
+    /// a new clock, so it wins over what other devices have and syncs out like any edit.
+    pub fn restore_change(&self, change: String) -> Result<(), CoreError> {
+        crate::restore::restore(self, &change)
+    }
+
     /// Links involving `task_id` (as source or target), or every link in the store when `None`.
     pub fn item_links(&self, task_id: Option<String>) -> Result<Vec<ItemLink>, CoreError> {
         db::item_links(&self.connection(), task_id.as_deref())
@@ -825,7 +846,7 @@ impl ProjectStore {
         target_ref: Option<String>,
     ) -> Result<ItemLink, CoreError> {
         let mut connection = self.connection();
-        let transaction = connection.transaction()?;
+        let transaction = db::write(&mut connection)?;
         db::task(&transaction, &source_item)?;
 
         let (target_item, target_ref, label) = match kind {
@@ -882,7 +903,7 @@ impl ProjectStore {
     /// Removes a link by id and notes it in the source task's history.
     pub fn delete_item_link(&self, id: String) -> Result<(), CoreError> {
         let mut connection = self.connection();
-        let transaction = connection.transaction()?;
+        let transaction = db::write(&mut connection)?;
         let link = db::item_link(&transaction, &id)?;
         let label = match link.kind {
             LinkKind::Blocks | LinkKind::Relates => {
@@ -907,6 +928,181 @@ impl ProjectStore {
         db::blocked_task_ids(&self.connection(), project_id.as_deref())
     }
 
+    /// Links to items outside OpenBoard: of one task, of one connector, or all of them.
+    pub fn outside_links(
+        &self,
+        task_id: Option<String>,
+        connector: Option<String>,
+    ) -> Result<Vec<OutsideLink>, CoreError> {
+        let connector = connector.map(|name| normalize_agent(&name)).transpose()?;
+        db::outside_links(&self.connection(), task_id.as_deref(), connector.as_deref())
+    }
+
+    /// The task `connector` tied to `outside_id`, if any: how a connector finds the item it made.
+    pub fn outside_link(&self, connector: String, outside_id: String) -> Result<Option<OutsideLink>, CoreError> {
+        let connector = normalize_agent(&connector)?;
+        let link = db::outside_link_by(&self.connection(), &connector, Some(outside_id.trim()), None)?;
+        Ok(link.filter(|link| link.outside_id == outside_id.trim()))
+    }
+
+    /// Ties a task to an item outside OpenBoard. A task has one link per connector: linking it again
+    /// moves the link to the new outside item. Refused when another task already has that item.
+    pub fn connect_task(
+        &self,
+        task_id: String,
+        connector: String,
+        outside_id: String,
+        url: String,
+    ) -> Result<OutsideLink, CoreError> {
+        let connector = normalize_agent(&connector)?;
+        let outside_id = required_text(&outside_id, "Outside id")?;
+        let actor = self.current_actor();
+        let connection = self.connection();
+        db::in_write(&connection, || {
+            let task = db::task(&connection, &task_id)?;
+            let taken = db::outside_link_by(&connection, &connector, Some(&outside_id), None)?
+                .filter(|link| link.outside_id == outside_id && link.task_id != task.id);
+            if let Some(taken) = taken {
+                let other = db::task(&connection, &taken.task_id)?;
+                return Err(CoreError::invalid(format!(
+                    "{connector} {outside_id} is linked to {} already.",
+                    task_key(&connection, &other)
+                )));
+            }
+            let now = db::now_millis();
+            let saved = db::outside_link_by(&connection, &connector, None, Some(&task.id))?
+                .filter(|link| link.task_id == task.id);
+            let link = match saved.clone() {
+                Some(saved) => {
+                    OutsideLink { outside_id: outside_id.clone(), url: url.trim().into(), updated_at: now, ..saved }
+                }
+                None => OutsideLink {
+                    id: db::new_id(),
+                    task_id: task.id.clone(),
+                    connector: connector.clone(),
+                    outside_id: outside_id.clone(),
+                    url: url.trim().into(),
+                    agreed: String::new(),
+                    created_at: now,
+                    updated_at: now,
+                },
+            };
+            if saved.as_ref() == Some(&link) {
+                return Ok(link);
+            }
+            db::upsert_outside_link(&connection, &link)?;
+            let old = saved.map(|saved| format!("{connector} {}", saved.outside_id)).unwrap_or_default();
+            if old != format!("{connector} {outside_id}") {
+                record(&connection, &task.id, "outside link", &old, &format!("{connector} {outside_id}"), &actor)?;
+            }
+            Ok(link)
+        })
+    }
+
+    /// What `connector` keeps on this device: its feed `position` and its own values, each as JSON
+    /// text. Empty for a connector that saved nothing.
+    pub fn connector_state(&self, connector: String) -> Result<HashMap<String, String>, CoreError> {
+        db::connector_state(&self.connection(), &normalize_agent(&connector)?)
+    }
+
+    /// Changes what `connector` keeps: `clear` first drops everything, then `unset` keys go and `set`
+    /// ones are saved. Values are JSON text (a number, a string in quotes, an object), at most
+    /// 64 KB each; `position` is a feed `seq`, 0 or more.
+    pub fn set_connector_state(
+        &self,
+        connector: String,
+        set: HashMap<String, String>,
+        unset: Vec<String>,
+        clear: bool,
+    ) -> Result<HashMap<String, String>, CoreError> {
+        const MAX_VALUE: usize = 64 * 1024;
+        let connector = normalize_agent(&connector)?;
+        for (key, value) in &set {
+            if key.trim().is_empty() || key.len() > 100 {
+                return Err(CoreError::invalid("A state key is 1 to 100 characters."));
+            }
+            if value.len() > MAX_VALUE {
+                return Err(CoreError::invalid(format!("The value of '{key}' is over 64 KB; keep state small.")));
+            }
+            let parsed: serde_json::Value = serde_json::from_str(value)
+                .map_err(|_| CoreError::invalid(format!("The value of '{key}' isn't JSON.")))?;
+            if key == "position" && !parsed.as_i64().is_some_and(|seq| seq >= 0) {
+                return Err(CoreError::invalid("'position' is a change number (`seq`), 0 or more."));
+            }
+        }
+        let mut connection = self.connection();
+        let transaction = db::write(&mut connection)?;
+        if clear {
+            db::clear_connector_state(&transaction, &connector)?;
+        }
+        for key in &unset {
+            db::set_connector_value(&transaction, &connector, key, None)?;
+        }
+        for (key, value) in &set {
+            db::set_connector_value(&transaction, &connector, key.trim(), Some(value))?;
+        }
+        let state = db::connector_state(&transaction, &connector)?;
+        transaction.commit()?;
+        Ok(state)
+    }
+
+    /// Brings back a disconnected outside link as it was, with its id, if its task and outside item
+    /// are still free for it.
+    pub(crate) fn reconnect(&self, link: OutsideLink) -> Result<(), CoreError> {
+        let actor = self.current_actor();
+        let connection = self.connection();
+        db::in_write(&connection, || {
+            db::task(&connection, &link.task_id)?;
+            crate::apply::check_outside(&connection, &link)?;
+            let link = OutsideLink { updated_at: db::now_millis(), ..link.clone() };
+            db::upsert_outside_link(&connection, &link)?;
+            let shown = format!("{} {}", link.connector, link.outside_id);
+            record(&connection, &link.task_id, "outside link", "", &shown, &actor)
+        })
+    }
+
+    /// Saves what both sides last agreed on for a task's link of `connector`: a JSON object, or empty.
+    pub fn set_outside_state(
+        &self,
+        task_id: String,
+        connector: String,
+        agreed: String,
+    ) -> Result<OutsideLink, CoreError> {
+        let connector = normalize_agent(&connector)?;
+        let agreed = agreed.trim().to_string();
+        if !agreed.is_empty()
+            && !serde_json::from_str::<serde_json::Value>(&agreed).is_ok_and(|value| value.is_object())
+        {
+            return Err(CoreError::invalid("The agreed values are a JSON object, like {\"title\": \"Fix it\"}."));
+        }
+        let connection = self.connection();
+        db::in_write(&connection, || {
+            let saved = db::outside_link_by(&connection, &connector, None, Some(&task_id))?
+                .filter(|link| link.task_id == task_id)
+                .ok_or_else(|| CoreError::invalid(format!("This item has no {connector} link.")))?;
+            if saved.agreed == agreed {
+                return Ok(saved);
+            }
+            let link = OutsideLink { agreed, updated_at: db::now_millis(), ..saved };
+            db::upsert_outside_link(&connection, &link)?;
+            Ok(link)
+        })
+    }
+
+    /// Unties a task from its item of `connector`. The item over there stays as it is.
+    pub fn disconnect_task(&self, task_id: String, connector: String) -> Result<(), CoreError> {
+        let connector = normalize_agent(&connector)?;
+        let actor = self.current_actor();
+        let connection = self.connection();
+        db::in_write(&connection, || {
+            let link = db::outside_link_by(&connection, &connector, None, Some(&task_id))?
+                .filter(|link| link.task_id == task_id)
+                .ok_or_else(|| CoreError::invalid(format!("This item has no {connector} link.")))?;
+            db::delete_row(&connection, "outside", &link.id)?;
+            record(&connection, &task_id, "outside link", &format!("{connector} {}", link.outside_id), "", &actor)
+        })
+    }
+
     /// Changes whenever another connection (the `openboard` command, an agent) commits to the store,
     /// so the app knows to reload. Its own writes don't change it.
     pub fn data_version(&self) -> Result<i64, CoreError> {
@@ -928,9 +1124,47 @@ impl ProjectStore {
 }
 
 impl ProjectStore {
+    /// The newest change feed number, 0 when there is none.
+    pub(crate) fn latest_change(&self) -> Result<i64, CoreError> {
+        Ok(self.connection().query_row("SELECT coalesce(max(seq), 0) FROM change_feed", [], |row| row.get(0))?)
+    }
+
+    /// Change feed rows after `since`, oldest first, at most `limit`, as change lines.
+    #[cfg(test)]
+    pub(crate) fn changes_since(&self, since: i64, limit: u32) -> Result<Vec<serde_json::Value>, CoreError> {
+        crate::feed::since(&self.connection(), since, limit, "", "")
+    }
+
+    /// The same, without what `device` made (for sending to that device) and what `actor` made (a
+    /// connector's own writes, so it doesn't get them back).
+    pub(crate) fn changes_for(
+        &self,
+        since: i64,
+        limit: u32,
+        device: &str,
+        actor: &str,
+    ) -> Result<Vec<serde_json::Value>, CoreError> {
+        crate::feed::since(&self.connection(), since, limit, device, actor)
+    }
+
+    /// Applies change lines from another device or a connector (see `apply`).
+    pub(crate) fn apply_changes(&self, lines: &[serde_json::Value]) -> Result<crate::apply::Summary, CoreError> {
+        crate::apply::apply(&self.connection(), lines)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tests_connection(&self) -> MutexGuard<'_, Connection> {
+        self.connection()
+    }
+
+    /// This store's device id.
+    pub(crate) fn device(&self) -> Result<String, CoreError> {
+        db::device_id(&self.connection())
+    }
+
     pub(crate) fn update_task_fields(&self, task: TaskItem, update_commit: bool) -> Result<TaskItem, CoreError> {
         let mut handle = self.connection();
-        let transaction = handle.transaction()?;
+        let transaction = db::write(&mut handle)?;
         let saved = db::task(&transaction, &task.id)?;
         let edited = write_task_edit(&transaction, &saved, task, update_commit, &self.current_actor())?;
         transaction.commit()?;
@@ -938,14 +1172,17 @@ impl ProjectStore {
     }
 
     pub fn set_actor(&self, actor: impl Into<String>) {
-        *self.actor.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = actor.into().trim().to_string();
+        let actor = actor.into().trim().to_string();
+        // The change feed reads it from the connection; a failure here only leaves the feed's actor blank.
+        let _ = crate::feed::set_actor(&self.connection(), &actor);
+        *self.actor.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = actor;
     }
 
-    fn current_actor(&self) -> String {
+    pub(crate) fn current_actor(&self) -> String {
         self.actor.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
     }
 
-    fn connection(&self) -> MutexGuard<'_, Connection> {
+    pub(crate) fn connection(&self) -> MutexGuard<'_, Connection> {
         self.connection.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
@@ -957,6 +1194,39 @@ fn task_key(connection: &Connection, task: &TaskItem) -> String {
 }
 
 /// Adding `source -> target` creates a cycle iff `source` is already reachable from `target` via `blocks`.
+/// The checks `create_item_link` makes, for a link that comes whole (from another device, or brought
+/// back from History): both tasks here, the kind's target, no copy of it, and no loop of `blocks`.
+pub(crate) fn check_new_link(connection: &Connection, link: &ItemLink) -> Result<(), CoreError> {
+    db::task(connection, &link.source_item)?;
+    match link.kind {
+        LinkKind::Blocks | LinkKind::Relates => {
+            let target = link
+                .target_item
+                .as_deref()
+                .filter(|_| link.target_ref.is_none())
+                .ok_or_else(|| CoreError::invalid("A link between items needs a target item."))?;
+            if target == link.source_item {
+                return Err(CoreError::invalid("A work item cannot link to itself."));
+            }
+            db::task(connection, target)?;
+            if db::item_link_exists(connection, &link.source_item, link.kind, Some(target), None)? {
+                return Err(CoreError::invalid("That link already exists."));
+            }
+            if link.kind == LinkKind::Blocks && creates_blocks_cycle(connection, &link.source_item, target)? {
+                return Err(CoreError::invalid("That link would create a blocking cycle."));
+            }
+        }
+        LinkKind::Evidence => {
+            let reference = link.target_ref.as_deref().filter(|_| link.target_item.is_none()).unwrap_or("");
+            required_text(reference, "Evidence reference")?;
+            if db::item_link_exists(connection, &link.source_item, link.kind, None, Some(reference))? {
+                return Err(CoreError::invalid("That link already exists."));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn creates_blocks_cycle(connection: &Connection, source: &str, target: &str) -> Result<bool, CoreError> {
     let mut visited = HashSet::new();
     let mut queue = VecDeque::new();
@@ -992,8 +1262,34 @@ fn record(
             old_value: old.into(),
             new_value: new.into(),
             actor: actor.into(),
+            outcome: String::new(),
+            seq: 0,
         },
+        true,
     )
+}
+
+/// A history entry that keeps the raw values too (see `db::record_change_raw`).
+#[allow(clippy::too_many_arguments)]
+fn record_raw(
+    connection: &Connection,
+    task_id: &str,
+    field: &str,
+    (old, old_raw): (&str, serde_json::Value),
+    (new, new_raw): (&str, serde_json::Value),
+    actor: &str,
+) -> Result<(), CoreError> {
+    let change = TaskChange {
+        task_id: task_id.into(),
+        at: db::now_millis(),
+        field: field.into(),
+        old_value: old.into(),
+        new_value: new.into(),
+        actor: actor.into(),
+        outcome: String::new(),
+        seq: 0,
+    };
+    db::record_change_raw(connection, &change, &old_raw, &new_raw)
 }
 
 /// One history entry per field that changed.
@@ -1015,6 +1311,8 @@ fn record_text(
     if let Some(last) = db::latest_change(connection, task_id)?
         && last.field == field
         && last.actor == actor
+        // Never into a change from another device, or its value would be lost.
+        && last.outcome.is_empty()
         && now - last.at < TEXT_EDIT_WINDOW_MS
     {
         return if last.old_value == new {
@@ -1123,13 +1421,17 @@ fn record_edits(connection: &Connection, saved: &TaskItem, edited: &TaskItem, ac
         let name = |id: &Option<String>| {
             id.as_deref().and_then(|id| db::module(connection, id).ok()).map(|m| m.name).unwrap_or_default()
         };
-        record(connection, id, "module", &name(&saved.module_id), &name(&edited.module_id), actor)?;
+        let (from, to) =
+            ((&*name(&saved.module_id), json!(saved.module_id)), (&*name(&edited.module_id), json!(edited.module_id)));
+        record_raw(connection, id, "module", from, to, actor)?;
     }
     if saved.cycle_id != edited.cycle_id {
         let name = |id: &Option<String>| {
             id.as_deref().and_then(|id| db::cycle(connection, id).ok()).map(|c| c.name).unwrap_or_default()
         };
-        record(connection, id, "cycle", &name(&saved.cycle_id), &name(&edited.cycle_id), actor)?;
+        let (from, to) =
+            ((&*name(&saved.cycle_id), json!(saved.cycle_id)), (&*name(&edited.cycle_id), json!(edited.cycle_id)));
+        record_raw(connection, id, "cycle", from, to, actor)?;
     }
     Ok(())
 }
@@ -1204,7 +1506,7 @@ fn check_holder(
 
 /// A done or archived task has no one working on it: its claim ends, and the agent stays as the one
 /// who had it. Every path that finishes or archives a task calls this. Returns whether it ended one.
-fn end_claim_if_finished(connection: &Connection, task: &TaskItem, actor: &str) -> Result<bool, CoreError> {
+pub(crate) fn end_claim_if_finished(connection: &Connection, task: &TaskItem, actor: &str) -> Result<bool, CoreError> {
     let finished = task.status == TaskStatus::Done || task.archived_at.is_some();
     if !finished || task.agent_session == AgentSession::None {
         return Ok(false);
@@ -1236,7 +1538,7 @@ fn move_task(connection: &Connection, id: &str, lane_id: &str, index: u32, actor
     db::set_task_order(connection, &order)?;
     if from != lane.id {
         let old = db::lane(connection, &from).map(|lane| lane.name).unwrap_or_default();
-        record(connection, id, "status", &old, &lane.name, actor)?;
+        record_raw(connection, id, "status", (&old, json!(from)), (&lane.name, json!(lane.id)), actor)?;
     }
     end_claim_if_finished(connection, &moved, actor)?;
     db::task(connection, id)
@@ -1309,6 +1611,7 @@ fn updated_label(connection: &Connection, label: TaskLabel) -> Result<TaskLabel,
 mod tests {
     use super::*;
     use crate::model::ThemeMode;
+    use serde_json::json;
 
     fn store() -> Arc<ProjectStore> {
         ProjectStore::open(IN_MEMORY.into()).unwrap()
@@ -2422,6 +2725,44 @@ mod tests {
     }
 
     #[test]
+    fn project_settings_save_goes_into_the_change_feed_whole_or_not_at_all() {
+        let store = store();
+        let web = store.create_project("Website".into()).unwrap();
+        let web = store.update_project(Project { key: "WEB".into(), ..web }).unwrap();
+        let book = store.create_project("Book".into()).unwrap();
+        store.update_project(Project { key: "BOOK".into(), ..book }).unwrap();
+        let bug = store.create_label(web.id.clone(), "Bug".into(), "red".into()).unwrap();
+        let last =
+            |store: &ProjectStore| store.changes_since(0, 100_000).unwrap().last().unwrap()["seq"].as_i64().unwrap();
+        let before = last(&store);
+
+        // A refused save leaves the feed as it was.
+        let renamed = TaskLabel { name: "Defect".into(), ..bug.clone() };
+        let clash = Project { key: "BOOK".into(), ..web.clone() };
+        assert!(
+            store.save_project_settings(clash, vec![renamed.clone()], "Design".into(), "pink".into(), None).is_err()
+        );
+        assert_eq!(last(&store), before);
+
+        let renamed_project = Project { name: "Site".into(), ..web.clone() };
+        store.save_project_settings(renamed_project, vec![renamed], "Design".into(), "pink".into(), None).unwrap();
+        let lines = store.changes_since(before, 1000).unwrap();
+        let has = |entity: &str, op: &str, field: &str, new: &str| {
+            lines.iter().any(|line| {
+                line["entity"] == entity
+                    && line["op"] == op
+                    && (field.is_empty() || line["field"] == field)
+                    && (line["new"] == new || line["new"]["name"] == new)
+            })
+        };
+        assert!(has("project", "set", "name", "Site"), "{lines:#?}");
+        assert!(has("label", "set", "name", "Defect"), "{lines:#?}");
+        assert!(has("label", "create", "", "Design"), "{lines:#?}");
+        // The linked repository is this Mac's own and never syncs.
+        assert!(!lines.iter().any(|line| line.to_string().contains("repository")));
+    }
+
+    #[test]
     fn project_settings_save_whole_or_not_at_all() {
         let store = store();
         let web = store.create_project("Website".into()).unwrap();
@@ -2473,6 +2814,271 @@ mod tests {
             .unwrap();
         assert_eq!(saved.name, "Site");
         assert_eq!(label_names(&web), ["Defect", "Design"]);
+    }
+
+    #[test]
+    fn a_task_ties_to_one_outside_item_per_connector_and_it_exports() {
+        let store = store();
+        let project = store.create_project("Website".into()).unwrap();
+        let todo = lane(&store, &project, TaskStatus::Todo);
+        let a = store.create_task(todo.id.clone(), "A".into(), false).unwrap();
+        let b = store.create_task(todo.id.clone(), "B".into(), false).unwrap();
+        let link = store.connect_task(a.id.clone(), "GitHub".into(), "o/r#24".into(), "https://x/24".into()).unwrap();
+        assert_eq!((link.connector.as_str(), link.outside_id.as_str()), ("github", "o/r#24"));
+        let taken = store.connect_task(b.id.clone(), "github".into(), "o/r#24".into(), String::new()).unwrap_err();
+        assert!(taken.to_string().contains("linked to"), "{taken}");
+        assert!(store.connect_task(a.id.clone(), "bad name!".into(), "1".into(), String::new()).is_err());
+
+        // Connecting again moves the link; the id stays.
+        let moved = store.connect_task(a.id.clone(), "github".into(), "o/r#25".into(), String::new()).unwrap();
+        assert_eq!(moved.id, link.id);
+        assert!(store.outside_link("github".into(), "o/r#24".into()).unwrap().is_none());
+        assert_eq!(store.outside_link("github".into(), "o/r#25".into()).unwrap().unwrap().task_id, a.id);
+        store.connect_task(b.id.clone(), "linear".into(), "ENG-1".into(), String::new()).unwrap();
+        assert_eq!(store.outside_links(None, Some("github".into())).unwrap().len(), 1);
+        assert_eq!(store.outside_links(Some(b.id.clone()), None).unwrap().len(), 1);
+
+        assert!(store.set_outside_state(a.id.clone(), "github".into(), "[1]".into()).is_err());
+        let agreed = store.set_outside_state(a.id.clone(), "github".into(), r#"{"title":"A"}"#.into()).unwrap();
+        assert_eq!(agreed.agreed, r#"{"title":"A"}"#);
+        assert!(store.set_outside_state(b.id.clone(), "github".into(), "{}".into()).is_err());
+
+        let fields: Vec<String> = store.task_history(a.id.clone()).unwrap().into_iter().map(|h| h.field).collect();
+        assert_eq!(fields.iter().filter(|f| *f == "outside link").count(), 2, "{fields:?}");
+
+        let other = self::store();
+        other.import_json(store.export_json().unwrap(), ImportMode::Merge).unwrap();
+        assert_eq!(other.outside_links(None, None).unwrap(), store.outside_links(None, None).unwrap());
+
+        store.disconnect_task(a.id.clone(), "github".into()).unwrap();
+        assert!(store.disconnect_task(a.id.clone(), "github".into()).is_err());
+        assert!(store.outside_links(Some(a.id.clone()), None).unwrap().is_empty());
+        // Restoring the disconnect brings the link back as it was, with its id.
+        let seq: i64 = store
+            .connection()
+            .query_row("SELECT seq FROM entity_change WHERE entity = 'outside' AND field = 'deleted'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        store.restore_change(format!("e{seq}")).unwrap();
+        let back = store.outside_links(Some(a.id.clone()), None).unwrap();
+        assert_eq!((back[0].id.as_str(), back[0].agreed.as_str()), (link.id.as_str(), r#"{"title":"A"}"#));
+        store.disconnect_task(a.id.clone(), "github".into()).unwrap();
+        store.delete_task(b.id.clone()).unwrap();
+        assert!(store.outside_links(None, None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_store_from_a_build_before_item_links_took_its_place_still_gets_them() {
+        let dir = std::env::temp_dir().join(format!("openboard-migrate-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("store.sqlite").to_string_lossy().into_owned();
+        // That build ran the sync migrations where `add_item_links` now is, had no links, and
+        // stopped where `ensure_item_links` is now.
+        let same = |a: db::Migration, b: db::Migration| a as usize == b as usize;
+        let stop = db::MIGRATIONS.iter().position(|m| same(*m, db::ensure_item_links)).unwrap();
+        let old = rusqlite::Connection::open(&path).unwrap();
+        for migrate in db::MIGRATIONS[..stop].iter().filter(|m| !same(**m, db::add_item_links)) {
+            migrate(&old).unwrap();
+        }
+        old.pragma_update(None, "user_version", stop as i64).unwrap();
+        let device = db::device_id(&old).unwrap();
+        drop(old);
+
+        let store = ProjectStore::open(path).unwrap();
+        let version: i64 = store.connection().query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
+        assert_eq!(version, db::MIGRATIONS.len() as i64);
+        assert!(store.item_links(None).unwrap().is_empty());
+        assert_eq!(db::device_id(&store.connection()).unwrap(), device);
+        let project = store.create_project("Web".into()).unwrap();
+        let todo = lane(&store, &project, TaskStatus::Todo);
+        let a = store.create_task(todo.id.clone(), "A".into(), false).unwrap();
+        let b = store.create_task(todo.id, "B".into(), false).unwrap();
+        store.create_item_link(a.id, LinkKind::Relates, Some(b.id), None).unwrap();
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_store_is_one_device_and_stamps_each_edit_with_a_growing_clock() {
+        let dir = std::env::temp_dir().join(format!("openboard-device-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("store.sqlite").to_string_lossy().into_owned();
+        let store = ProjectStore::open(path.clone()).unwrap();
+        let device = db::device_id(&store.connection()).unwrap();
+        assert!(crate::clock::is_device_id(&device), "{device}");
+
+        let project = store.create_project("Test".into()).unwrap();
+        let mut task = store.create_task(lane(&store, &project, TaskStatus::Todo).id, "One".into(), false).unwrap();
+        task.priority = Priority::High;
+        task = store.update_task(task).unwrap();
+        task.title = "Two".into();
+        store.update_task(task.clone()).unwrap();
+        let stamps = |store: &ProjectStore| -> Vec<(String, String)> {
+            let connection = store.connection();
+            let mut statement = connection.prepare("SELECT device, clock FROM task_change ORDER BY seq").unwrap();
+            statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?))).unwrap().map(Result::unwrap).collect()
+        };
+        let first = stamps(&store);
+        assert!(first.len() >= 3, "{first:?}");
+        assert!(first.iter().all(|(stamp, _)| *stamp == device));
+        let clocks: Vec<&String> = first.iter().map(|(_, clock)| clock).collect();
+        assert!(clocks.windows(2).all(|pair| pair[0] < pair[1]), "{clocks:?}");
+        assert!(clocks.iter().all(|clock| crate::clock::Clock::parse(clock).is_some_and(|c| c.device == device)));
+
+        // Folding a title edit into the last entry gives it a newer clock.
+        task.title = "Three".into();
+        store.update_task(task).unwrap();
+        let folded = stamps(&store);
+        assert_eq!(folded.len(), first.len());
+        assert!(folded.last().unwrap().1 > first.last().unwrap().1);
+
+        // The same file opened again is the same device, and its clock goes on from where it was.
+        drop(store);
+        let reopened = ProjectStore::open(path).unwrap();
+        assert_eq!(db::device_id(&reopened.connection()).unwrap(), device);
+        let last = folded.last().unwrap().1.clone();
+        assert!(db::next_clock(&reopened.connection()).unwrap() > last);
+
+        // Exports leave the id out; an import keeps the importing store's own id and leaves the
+        // file's history unstamped.
+        let export = reopened.export_json().unwrap();
+        assert!(!export.contains(&device));
+        let other = ProjectStore::open(IN_MEMORY.into()).unwrap();
+        let other_device = db::device_id(&other.connection()).unwrap();
+        assert_ne!(other_device, device);
+        other.import_json(export, ImportMode::Replace).unwrap();
+        assert_eq!(db::device_id(&other.connection()).unwrap(), other_device);
+        assert!(stamps(&other).iter().all(|(device, clock)| device.is_empty() && clock.is_empty()));
+        drop(reopened);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_change_feed_records_every_kind_of_write_with_raw_values() {
+        let store = store();
+        store.set_actor("cli");
+        let device = db::device_id(&store.connection()).unwrap();
+        let project = store.create_project("Web".into()).unwrap();
+        let todo = lane(&store, &project, TaskStatus::Todo);
+        let doing = lane(&store, &project, TaskStatus::Doing);
+        let bug = store.create_label(project.id.clone(), "Bug".into(), "red".into()).unwrap();
+        let mut task = store.create_task(todo.id.clone(), "Ship".into(), false).unwrap();
+        task.priority = Priority::High;
+        let task = store.update_task(task).unwrap();
+        store.set_task_labels(task.id.clone(), vec![bug.id.clone()]).unwrap();
+        store.move_task(task.id.clone(), doing.id.clone(), 0).unwrap();
+        store.claim_task(task.id.clone(), "claude".into(), None, false).unwrap();
+        store.archive_task(task.id.clone()).unwrap();
+        store.restore_task(task.id.clone()).unwrap();
+        store.pin_item(PinKind::Task, task.id.clone()).unwrap();
+        store.unpin_item(PinKind::Task, task.id.clone()).unwrap();
+        store.delete_task(task.id.clone()).unwrap();
+
+        let lines = store.changes_since(0, 1000).unwrap();
+        let find = |entity: &str, op: &str, field: Option<&str>| {
+            lines
+                .iter()
+                .find(|line| {
+                    line["entity"] == entity && line["op"] == op && field.is_none_or(|field| line["field"] == field)
+                })
+                .unwrap_or_else(|| panic!("no {entity} {op} {field:?} in {lines:#?}"))
+        };
+        assert_eq!(find("project", "create", None)["new"]["name"], "Web");
+        assert_eq!(find("lane", "create", None)["project_id"], project.id.as_str());
+        assert_eq!(find("label", "create", None)["new"]["name"], "Bug");
+        let created = find("task", "create", None);
+        assert_eq!(created["new"]["title"], "Ship");
+        assert!(created["new"].get("agent").is_none() && created["new"].get("label_ids").is_none());
+        assert_eq!(find("task", "set", Some("priority"))["new"], "high");
+        assert_eq!(find("task", "set", Some("label_ids"))["new"], json!([bug.id]));
+        let moved = find("task", "set", Some("lane_id"));
+        assert_eq!((&moved["old"], &moved["new"]), (&json!(todo.id), &json!(doing.id)));
+        assert_eq!(find("task", "set", Some("status"))["new"], "doing");
+        // The lane it moved into says where it went.
+        let into = |line: &&serde_json::Value| line["op"] == "order" && line["entity_id"] == doing.id.as_str();
+        assert_eq!(lines.iter().find(into).unwrap()["new"], json!([task.id]));
+        find("task", "archive", None);
+        find("task", "restore", None);
+        find("pin", "create", None);
+        find("pin", "delete", None);
+        assert_eq!(find("task", "delete", None)["entity_id"], task.id.as_str());
+        // The deleted task's own History went with it; a copy of the row stays to bring it back.
+        let (name, row): (String, String) = store
+            .connection()
+            .query_row(
+                "SELECT old_value, old_raw FROM entity_change WHERE entity = 'task' AND field = 'deleted'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(name, "Ship");
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&row).unwrap()["id"], task.id.as_str());
+
+        // Claims stay on this device; every line is this device's, in clock order.
+        assert!(!lines.iter().any(|line| line.to_string().contains("claude")), "{lines:#?}");
+        assert!(lines.iter().all(|line| line["device"] == device.as_str() && line["actor"] == "cli"));
+        assert!(lines.iter().all(|line| line["id"] == format!("{device}:{}", line["seq"]).as_str()));
+        let clocks: Vec<&str> = lines.iter().map(|line| line["clock"].as_str().unwrap()).collect();
+        assert!(clocks.windows(2).all(|pair| pair[0] < pair[1]));
+        let seqs: Vec<i64> = lines.iter().map(|line| line["seq"].as_i64().unwrap()).collect();
+        assert_eq!(store.changes_since(seqs[2], 1000).unwrap().len(), lines.len() - 3);
+        assert_eq!(store.changes_since(0, 2).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn the_change_feed_records_order_renames_and_deletes() {
+        let store = store();
+        let first = store.create_project("First".into()).unwrap();
+        let second = store.create_project("Second".into()).unwrap();
+        let start = store.changes_since(0, 1000).unwrap().len() as i64;
+        let seq_at =
+            |store: &ProjectStore| store.changes_since(0, 10_000).unwrap().last().unwrap()["seq"].as_i64().unwrap();
+        let since = seq_at(&store);
+        assert!(since >= start);
+
+        store.move_project(second.id.clone(), 0).unwrap();
+        store.rename_project(first.id.clone(), "Renamed".into()).unwrap();
+        store.set_project_archived(first.id.clone(), true).unwrap();
+        let lanes = store.lanes(second.id.clone()).unwrap();
+        store.move_lane(lanes.last().unwrap().id.clone(), 1).unwrap();
+        store.rename_lane(lanes[1].id.clone(), "Next".into()).unwrap();
+        let lines = store.changes_since(since, 1000).unwrap();
+        let ops: Vec<(String, String, String)> = lines
+            .iter()
+            .map(|line| {
+                let text = |key: &str| line[key].as_str().unwrap_or_default().to_string();
+                (text("entity"), text("op"), text("field"))
+            })
+            .collect();
+        let has = |entity: &str, op: &str, field: &str| ops.contains(&(entity.into(), op.into(), field.into()));
+        assert!(has("project", "order", "projects"), "{ops:?}");
+        assert!(has("project", "set", "name"), "{ops:?}");
+        assert!(has("project", "archive", ""), "{ops:?}");
+        assert!(has("project", "order", "lanes"), "{ops:?}");
+        assert!(has("lane", "set", "name"), "{ops:?}");
+        // Moving a project records one order line, not a line per project.
+        assert_eq!(ops.iter().filter(|(_, op, _)| op == "order").count(), 2, "{ops:?}");
+        let order = lines.iter().find(|line| line["field"] == "projects").unwrap();
+        assert_eq!(order["new"][0], second.id.as_str());
+
+        // A replace import records a delete for what the file doesn't have.
+        let mut file: serde_json::Value = serde_json::from_str(&store.export_json().unwrap()).unwrap();
+        let keep = |items: &mut serde_json::Value, key: &str| {
+            items.as_array_mut().unwrap().retain(|item| item[key] == second.id.as_str());
+        };
+        keep(&mut file["projects"], "id");
+        for kind in ["lanes", "labels", "cycles", "modules", "tasks", "pins"] {
+            keep(&mut file[kind], "project_id");
+        }
+        let before = seq_at(&store);
+        store.import_json(file.to_string(), ImportMode::Replace).unwrap();
+        let deletes: Vec<serde_json::Value> =
+            store.changes_since(before, 1000).unwrap().into_iter().filter(|line| line["op"] == "delete").collect();
+        assert_eq!(deletes.len(), 1, "{deletes:#?}");
+        assert_eq!(
+            (deletes[0]["entity"].as_str(), deletes[0]["entity_id"].as_str()),
+            (Some("project"), Some(first.id.as_str()))
+        );
     }
 
     #[test]

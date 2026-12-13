@@ -6,19 +6,20 @@ use serde::{Deserialize, Serialize};
 use crate::db;
 use crate::error::CoreError;
 use crate::model::{
-    AgentSession, Cycle, DEFAULT_PROJECT_ICON, ItemLink, Lane, LinkKind, Module, PROJECT_COLORS, Pin, Project,
-    TaskChange, TaskItem, TaskLabel, TaskStatus, normalize_agent, normalized_key, normalized_theme_colors,
+    AgentSession, Cycle, DEFAULT_PROJECT_ICON, ItemLink, Lane, LinkKind, Module, OutsideLink, PROJECT_COLORS, Pin,
+    Project, TaskChange, TaskItem, TaskLabel, TaskStatus, normalize_agent, normalized_key, normalized_theme_colors,
     required_text, suggested_key, validate_cycle_dates, validate_date,
 };
 
 const FORMAT: &str = "openboard";
 /// Version 2 added lanes, version 3 project keys, task numbers, labels, and five priorities,
 /// version 4 task types, cycles, and modules, version 5 project themes, version 6 sidebar pins, version 7 task history, version 8 archived tasks,
-/// version 9 the agent that holds a task, version 10 commit metadata, version 11 history actor, version 12 work item links.
+/// version 9 the agent that holds a task, version 10 commit metadata, version 11 history actor, version 12 work item links,
+/// version 13 History outcomes and outside links.
 /// Older files still import:
 /// tasks land in lanes by status and get keys and numbers on the way in, and projects get the
 /// default theme.
-const VERSION: u32 = 12;
+const VERSION: u32 = 13;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
 #[serde(rename_all = "lowercase")]
@@ -56,6 +57,9 @@ struct ExportFile {
     history: Vec<TaskChange>,
     #[serde(default)]
     links: Vec<ItemLink>,
+    /// Version 13: tasks' links to items outside OpenBoard, made by connectors.
+    #[serde(default)]
+    outside_links: Vec<OutsideLink>,
 }
 
 pub(crate) fn export(connection: &Connection) -> Result<String, CoreError> {
@@ -76,6 +80,8 @@ fn export_projects(connection: &Connection, only: Option<&str>) -> Result<String
     let history = db::task_changes(connection, None)?
         .into_iter()
         .filter(|c| exported_task_ids.contains(c.task_id.as_str()))
+        // Entry numbers belong to this store; the file leaves them out.
+        .map(|c| TaskChange { seq: 0, ..c })
         .collect();
     let links = db::item_links(connection, None)?
         .into_iter()
@@ -83,6 +89,10 @@ fn export_projects(connection: &Connection, only: Option<&str>) -> Result<String
             exported_task_ids.contains(l.source_item.as_str())
                 && l.target_item.as_deref().is_none_or(|t| exported_task_ids.contains(t))
         })
+        .collect();
+    let outside_links = db::outside_links(connection, None, None)?
+        .into_iter()
+        .filter(|l| exported_task_ids.contains(l.task_id.as_str()))
         .collect();
     let file = ExportFile {
         format: FORMAT.into(),
@@ -97,8 +107,52 @@ fn export_projects(connection: &Connection, only: Option<&str>) -> Result<String
         pins: db::pins(connection, only)?,
         history,
         links,
+        outside_links,
     };
     serde_json::to_string_pretty(&file).map_err(|error| CoreError::Storage { message: error.to_string() })
+}
+
+/// Before a replace empties the store: everything the file doesn't have is deleted, so the change feed
+/// says so. A project's deletion covers its lanes, labels, cycles, modules, tasks, and pins.
+fn record_replaced(connection: &Connection, file: &ExportFile) -> Result<(), CoreError> {
+    let kept: HashSet<&str> = file
+        .projects
+        .iter()
+        .map(|item| item.id.as_str())
+        .chain(file.lanes.iter().map(|item| item.id.as_str()))
+        .chain(file.labels.iter().map(|item| item.id.as_str()))
+        .chain(file.cycles.iter().map(|item| item.id.as_str()))
+        .chain(file.modules.iter().map(|item| item.id.as_str()))
+        .chain(file.tasks.iter().map(|item| item.id.as_str()))
+        .chain(file.pins.iter().map(|item| item.id.as_str()))
+        .chain(file.links.iter().map(|item| item.id.as_str()))
+        .chain(file.outside_links.iter().map(|item| item.id.as_str()))
+        .collect();
+    let kept_projects: HashSet<&str> = file.projects.iter().map(|project| project.id.as_str()).collect();
+    for entity in ["project", "outside_link", "link", "pin", "task", "label", "cycle", "module", "lane"] {
+        let sql = match entity {
+            "project" => "SELECT id, id FROM project".to_string(),
+            "link" => {
+                "SELECT item_link.id, task.project_id FROM item_link JOIN task ON task.id = item_link.source_item"
+                    .to_string()
+            }
+            "outside_link" => {
+                "SELECT outside_link.id, task.project_id FROM outside_link JOIN task ON task.id = outside_link.task_id"
+                    .to_string()
+            }
+            _ => format!("SELECT id, project_id FROM {entity}"),
+        };
+        let rows: Vec<(String, String)> =
+            connection.prepare(&sql)?.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<Result<_, _>>()?;
+        for (id, project_id) in rows {
+            // Rows of a project that goes are covered by the project's own delete.
+            if kept.contains(id.as_str()) || (entity != "project" && !kept_projects.contains(project_id.as_str())) {
+                continue;
+            }
+            db::delete_row(connection, if entity == "outside_link" { "outside" } else { entity }, &id)?;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn import(connection: &mut Connection, json: &str, mode: ImportMode) -> Result<ImportSummary, CoreError> {
@@ -106,10 +160,11 @@ pub(crate) fn import(connection: &mut Connection, json: &str, mode: ImportMode) 
         .map_err(|error| CoreError::import(format!("This is not an OpenBoard export file ({error}).")))?;
     validate(&file)?;
 
-    let transaction = connection.transaction()?;
+    let transaction = db::write(connection)?;
     if mode == ImportMode::Replace {
+        record_replaced(&transaction, &file)?;
         transaction.execute_batch(
-            "DELETE FROM item_link; DELETE FROM task_change; DELETE FROM pin; DELETE FROM task; DELETE FROM label; \
+            "DELETE FROM outside_link; DELETE FROM item_link; DELETE FROM task_change; DELETE FROM pin; DELETE FROM task; DELETE FROM label; \
              DELETE FROM cycle; DELETE FROM module; DELETE FROM lane; DELETE FROM project;",
         )?;
     }
@@ -202,7 +257,7 @@ pub(crate) fn import(connection: &mut Connection, json: &str, mode: ImportMode) 
     }
     for change in &file.history {
         if with_history.contains(change.task_id.as_str()) && db::task(&transaction, &change.task_id).is_ok() {
-            db::record_change(&transaction, change)?;
+            db::record_change(&transaction, change, false)?;
         }
     }
     // A pin whose item is missing or in another project is dropped, not an error. A pin for an item
@@ -236,6 +291,16 @@ pub(crate) fn import(connection: &mut Connection, json: &str, mode: ImportMode) 
         };
         if valid {
             db::upsert_item_link(&transaction, link)?;
+        }
+    }
+    // An outside link goes with its task; one whose task or outside item is taken here is dropped.
+    for link in &file.outside_links {
+        let Ok(connector) = normalize_agent(&link.connector) else { continue };
+        let link = OutsideLink { connector, ..link.clone() };
+        let saved = db::outside_link_by(&transaction, &link.connector, Some(&link.outside_id), Some(&link.task_id))?;
+        let clash = saved.is_some_and(|saved| saved.id != link.id);
+        if !clash && !link.outside_id.trim().is_empty() && db::task(&transaction, &link.task_id).is_ok() {
+            db::upsert_outside_link(&transaction, &link)?;
         }
     }
     transaction.commit()?;

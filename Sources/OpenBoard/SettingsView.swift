@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 enum SettingsTab: String, CaseIterable {
-    case general, appearance, sidebar, board, data, icon
+    case general, appearance, sidebar, board, data, connectors, icon
 }
 
 /// The Settings window, laid out like System Settings: the panes in a sidebar with a search field
@@ -100,6 +100,7 @@ struct SettingsView: View {
         case .sidebar: SidebarSettings()
         case .board: BoardSettings()
         case .data: DataSettings(model: model)
+        case .connectors: ConnectorsSettings(model: model)
         case .icon: IconSettings()
         }
     }
@@ -376,6 +377,7 @@ struct CardPropertyToggles: View {
 
 private struct BoardSettings: View {
     @AppStorage(SettingKey.doneWindow) private var doneWindow: DoneWindow = .month
+    @AppStorage(SettingKey.swimlanes) private var swimlanes: SwimlaneGroup = .none
     @AppStorage(SettingKey.showBacklogColumn) private var showsBacklog = true
     @AppStorage(SettingKey.cardStyle) private var cardStyle: SurfaceStyle = .glass
 
@@ -400,6 +402,10 @@ private struct BoardSettings: View {
             Section {
                 Toggle(SettingEntry.showBacklogColumn.title, isOn: $showsBacklog)
                     .settingAnchor(.showBacklogColumn)
+                Picker(SettingEntry.swimlanes.title, selection: $swimlanes) {
+                    ForEach(SwimlaneGroup.allCases) { Text($0.title).tag($0) }
+                }
+                .settingAnchor(.swimlanes)
             }
             Section {
                 Picker(SettingEntry.doneWindow.title, selection: $doneWindow) {
