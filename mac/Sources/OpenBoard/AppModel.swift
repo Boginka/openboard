@@ -100,6 +100,8 @@ final class AppModel {
     private(set) var storeRevision: UInt64 = 0
     /// Sidebar pins of every active project.
     private(set) var pinsByProject: [String: [Pin]] = [:]
+    /// Open task IDs blocked by an unfinished, unarchived blocker.
+    private(set) var blockedTaskIDs: Set<String> = []
 
     var destination: Destination? = .home {
         didSet {
@@ -158,6 +160,9 @@ final class AppModel {
     var revealedSetting: String?
     var taskDraft: TaskDraft? {
         didSet { if taskDraft != nil { opened(.newTask) } }
+    }
+    var taskAddingLink: TaskItem? {
+        didSet { if taskAddingLink != nil { opened(.addLink) } }
     }
     /// The project being set up on the sidebar's New Project page. Saved only by Create.
     var projectDraft: Project?
@@ -432,11 +437,13 @@ final class AppModel {
             labels = attempt { try store.labels(projectId: id) } ?? []
             modules = attempt { try store.modules(projectId: id) } ?? []
             tasks = attempt { try store.tasks(projectId: id) } ?? []
+            blockedTaskIDs = Set(attempt { try store.blockedTaskIds(projectId: id) } ?? [])
         case .home, nil:
             lanes = []
             labels = []
             modules = []
             tasks = projects.flatMap { project in attempt { try store.tasks(projectId: project.id) } ?? [] }
+            blockedTaskIDs = Set(attempt { try store.blockedTaskIds(projectId: nil) } ?? [])
         }
         labelFilter = labelFilter.filter { id in labels.contains { $0.id == id } }
         if let moduleFilter, !modules.contains(where: { $0.id == moduleFilter }) { self.moduleFilter = nil }
@@ -511,9 +518,18 @@ final class AppModel {
 
     /// Takes a saved task back from the store.
     func replaceLocally(_ task: TaskItem, at index: Int) {
+        let statusChanged = tasks[index].status != task.status
         taskRevision &+= 1
         tasks[index] = task
         tasksByLane = Dictionary(grouping: tasks, by: \.laneId)
+        if statusChanged {
+            reloadBlockedTaskIDs()
+        }
+    }
+
+    private func reloadBlockedTaskIDs() {
+        let projectID = if case .project(let id) = destination { id } else { String?.none }
+        blockedTaskIDs = Set(attempt { try store.blockedTaskIds(projectId: projectID) } ?? [])
     }
 
     /// Publish only the fields owned by a move. Preserve any title/label edits made while the
@@ -526,6 +542,7 @@ final class AppModel {
         guard let taskIndex = tasks.firstIndex(where: { $0.id == saved.id }) else { return }
         taskRevision &+= 1
         var moved = tasks[taskIndex]
+        let statusChanged = moved.status != saved.status
         moved.laneId = saved.laneId
         moved.status = saved.status
         moved.completedAt = saved.completedAt
@@ -543,12 +560,17 @@ final class AppModel {
         }
         tasks.sort { $0.sortOrder < $1.sortOrder }
         tasksByLane = Dictionary(grouping: tasks, by: \.laneId)
+        if let blockedIDs = result.blockedIDs {
+            blockedTaskIDs = blockedIDs
+        } else if statusChanged {
+            reloadBlockedTaskIDs()
+        }
     }
 
     // MARK: One thing open at a time
 
     enum Presentation {
-        case commit, search, newTask, themeEditor, iconEditor, manageProjects, archive, projectSettings
+        case commit, search, newTask, addLink, themeEditor, iconEditor, manageProjects, archive, projectSettings
         case projectDeletion, laneRename, laneDeletion, taskDeletion, moduleEditor, newModule, projectList
     }
 
@@ -563,6 +585,7 @@ final class AppModel {
         if kept != .commit { commitBeingViewed = nil }
         if kept != .search { isSearching = false }
         if kept != .newTask { taskDraft = nil }
+        if kept != .addLink { taskAddingLink = nil }
         if kept != .themeEditor { themeEditorProjectID = nil }
         if kept != .iconEditor { iconEditorProjectID = nil }
         if kept != .manageProjects { isManagingProjects = false }

@@ -166,6 +166,9 @@ struct AppCommands: Commands {
             Button("Rename") { if let model, let selectedTask { model.renamingTaskID = selectedTask.id } }
                 .keyboardShortcut("r", modifiers: [.command, .shift])
                 .disabled(selectedTask == nil)
+            Button("Add Link…") { if let model, let selectedTask { model.taskAddingLink = selectedTask } }
+                .keyboardShortcut("l")
+                .disabled(selectedTask == nil)
             Divider()
             Button("Move to Next Lane") { moveSelectedTask(by: 1) }
                 .keyboardShortcut("]")

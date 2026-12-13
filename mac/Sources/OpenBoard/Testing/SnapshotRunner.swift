@@ -107,6 +107,7 @@ enum SnapshotRunner {
         await captureLivePreview(model: model, window: window, output: output)
         await checkOpenInSheet(model: model, window: window, output: output)
         await checkSavedLongNotes(model: model, window: window)
+        await checkItemLinks(model: model, window: window, output: output)
 
         await setUpConnectors(model: model, window: window, output: output)
         if let project = model.projects.first {
@@ -1423,6 +1424,65 @@ enum SnapshotRunner {
             model.commitBeingViewed = nil
             try? await Task.sleep(for: .milliseconds(300))
         }
+    }
+
+    private static func checkItemLinks(model: AppModel, window: NSWindow, output: URL) async {
+        guard let project = model.projects.first else { return }
+        model.destination = .project(project.id)
+        model.projectTab = .workItems
+        guard let blocked = firstInProgressTask(in: model),
+              let blocker = model.tasks.first(where: { $0.id != blocked.id && $0.status == .todo }),
+              let related = model.tasks.first(where: { $0.id != blocked.id && $0.id != blocker.id && $0.status == .backlog })
+        else {
+            log("LINKS missing sample tasks")
+            failures += 1
+            return
+        }
+
+        let created = model.createItemLink(sourceItemID: blocker.id, kind: .blocks, targetItemID: blocked.id, targetRef: nil)
+            && model.createItemLink(sourceItemID: blocked.id, kind: .relates, targetItemID: related.id, targetRef: nil)
+            && model.createItemLink(sourceItemID: blocked.id, kind: .evidence, targetItemID: nil,
+                                    targetRef: "https://github.com/igorsyrbu/openboard/issues/28")
+        if !created || !model.isBlocked(blocked.id) || model.links(for: blocked.id).count != 3 {
+            log("LINKS create or blocked state failed (created=\(created), blocked=\(model.isBlocked(blocked.id)), count=\(model.links(for: blocked.id).count))")
+            failures += 1
+        }
+
+        await captureSheets(window: window, output: output) {
+            model.taskAddingLink = blocked
+        } dismiss: {
+            model.taskAddingLink = nil
+        } name: { "add-link-\($0)" }
+
+        let interfaceBefore = model.defaults.string(forKey: SettingKey.interfaceStyle)
+        model.defaults.set(SurfaceStyle.solid.rawValue, forKey: SettingKey.interfaceStyle)
+        model.selectedTaskID = blocked.id
+        for (mode, appearance) in modes {
+            NSApp.appearance = NSAppearance(named: appearance)
+            try? await Task.sleep(for: .milliseconds(800))
+            capture(window, to: output.appending(path: "item-links-\(mode).png"))
+        }
+        NSApp.appearance = NSAppearance(named: .aqua)
+        if let interfaceBefore {
+            model.defaults.set(interfaceBefore, forKey: SettingKey.interfaceStyle)
+        } else {
+            model.defaults.removeObject(forKey: SettingKey.interfaceStyle)
+        }
+
+        model.setStatus(.done, of: blocker)
+        let unblockedAfterDone = !model.isBlocked(blocked.id)
+        if !unblockedAfterDone {
+            log("LINKS moving blocker to done did not clear blocked status")
+            failures += 1
+        }
+        model.setStatus(blocker.status, of: blocker)
+        for link in model.links(for: blocked.id) {
+            model.deleteItemLink(id: link.id)
+        }
+        model.selectedTaskID = nil
+        let cleaned = model.links(for: blocked.id).isEmpty && !model.isBlocked(blocked.id)
+        if !cleaned { failures += 1 }
+        log("LINKS blocked=true unblockedAfterDone=\(unblockedAfterDone) cleaned=\(cleaned)")
     }
 
     private static func firstInProgressTask(in model: AppModel) -> TaskItem? {

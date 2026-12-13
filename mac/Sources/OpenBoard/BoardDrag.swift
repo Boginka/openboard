@@ -641,6 +641,7 @@ private struct LiftedCardContent: View {
 
     var body: some View {
         TaskCard(task: task, identifier: model.identifier(of: task),
-                 labels: model.labels(of: task), module: model.module(of: task), isSelected: false)
+                 labels: model.labels(of: task), module: model.module(of: task),
+                 isSelected: false, isBlocked: model.isBlocked(task.id))
     }
 }

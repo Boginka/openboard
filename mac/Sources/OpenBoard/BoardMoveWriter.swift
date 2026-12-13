@@ -12,6 +12,7 @@ nonisolated struct BoardMoveResult: Sendable {
     /// A failed follow-up read must not turn a successful commit into a rejected move.
     let destination: [TaskItem]?
     var swimlaneChange: BoardSwimlaneChange? = nil
+    var blockedIDs: Set<String>? = nil
 }
 
 /// Board drops cross this boundary before entering synchronous Rust/SQLite code.
@@ -51,7 +52,8 @@ actor BoardMoveWriter {
                     }
                 }
                 let destination = try? store.tasks(projectId: task.projectId).filter { $0.laneId == laneID }
-                return BoardMoveResult(task: task, destination: destination, swimlaneChange: swimlaneChange)
+                let blockedIDs = (try? store.blockedTaskIds(projectId: task.projectId)).map(Set.init)
+                return BoardMoveResult(task: task, destination: destination, swimlaneChange: swimlaneChange, blockedIDs: blockedIDs)
             }
         }
     }
