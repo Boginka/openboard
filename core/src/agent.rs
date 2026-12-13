@@ -12,10 +12,11 @@ use serde_json::{Map, Value, json};
 
 use crate::error::CoreError;
 use crate::model::{
-    AgentSession, ItemLink, Lane, LinkKind, Module, Priority, Project, TaskItem, TaskKind, TaskLabel, TaskStatus,
-    normalize_agent,
+    AgentSession, ItemLink, Lane, LinkKind, Module, OutsideLink, Priority, Project, TaskItem, TaskKind, TaskLabel,
+    TaskStatus, normalize_agent,
 };
 use crate::store::ProjectStore;
+use crate::transfer::ImportMode;
 
 const AGENTS_MD: &str = include_str!("../../AGENTS.md");
 /// Where the guide ends in `AGENTS.md`; what follows is for people and agents changing OpenBoard's code.
@@ -270,7 +271,102 @@ pub const TOOLS: &[Tool] = &[
             })
         },
     },
+    Tool {
+        name: "get_history",
+        description: "History of a work item (WEB-12) or of a project's lanes, labels, modules, and pins (WEB), newest first. Each entry has a `change` id for restore_change. `actor` keeps one actor's entries.",
+        schema: || json!({"type":"object", "properties":{"id":{"type":"string"}, "actor":{"type":"string"}}, "required":["id"]}),
+    },
+    Tool {
+        name: "restore_change",
+        description: "Set back the value a History entry set (its `change` id, t12 or e12), as a new edit that every device takes. Brings back an item deleted on another device too.",
+        schema: || json!({"type":"object", "properties":{"change":{"type":"string"}}, "required":["change"]}),
+    },
 ];
+
+/// `openboard batch`: many tool calls in one process and one transaction, so a connector's 500
+/// changes are one write. Each call is `{"tool": "update_task", "args": {…}}`. A string argument
+/// `"$2.id"` is field `id` of call 2's answer (calls count from 1), so a call can use what an
+/// earlier one made. The first call that fails undoes them all and names its place; nothing is
+/// saved. Deletes, export, and import aren't batched.
+pub fn run_batch(store: &Arc<ProjectStore>, calls: &[Value]) -> Result<Vec<Value>, CoreError> {
+    run_batch_checked(store, calls, &|_, _| Ok(()))
+}
+
+/// A tool call's check before it runs (a connector's permissions).
+pub type CallCheck<'a> = &'a dyn Fn(&str, &Value) -> Result<(), CoreError>;
+
+/// `run_batch`, with each call checked by `check` before it runs.
+pub fn run_batch_checked(
+    store: &Arc<ProjectStore>,
+    calls: &[Value],
+    check: CallCheck,
+) -> Result<Vec<Value>, CoreError> {
+    store.connection().execute_batch("BEGIN IMMEDIATE")?;
+    let mut answers: Vec<Value> = Vec::with_capacity(calls.len());
+    for (index, call_line) in calls.iter().enumerate() {
+        let answer = batch_call(store, call_line, &answers, check);
+        match answer {
+            Ok(answer) => answers.push(answer),
+            Err(error) => {
+                let _ = store.connection().execute_batch("ROLLBACK");
+                let tool = call_line.get("tool").and_then(Value::as_str).unwrap_or("?");
+                return Err(CoreError::invalid(format!("Call {} ({tool}): {error} Nothing was saved.", index + 1)));
+            }
+        }
+    }
+    if let Err(error) = store.connection().execute_batch("COMMIT") {
+        let _ = store.connection().execute_batch("ROLLBACK");
+        return Err(error.into());
+    }
+    Ok(answers)
+}
+
+fn batch_call(
+    store: &Arc<ProjectStore>,
+    line: &Value,
+    answers: &[Value],
+    check: CallCheck,
+) -> Result<Value, CoreError> {
+    let tool = line
+        .get("tool")
+        .and_then(Value::as_str)
+        .ok_or_else(|| CoreError::invalid("Each line is {\"tool\": …, \"args\": {…}}."))?;
+    if ["delete_task", "export_data", "import_data", "import_file"].contains(&tool) {
+        return Err(CoreError::invalid(format!(
+            "'{tool}' isn't batched: archive instead of deleting, and export or import on their own."
+        )));
+    }
+    let mut args = line.get("args").cloned().unwrap_or_else(|| json!({}));
+    if !args.is_object() {
+        return Err(CoreError::invalid("'args' is an object."));
+    }
+    fill_references(&mut args, answers)?;
+    check(tool, &args)?;
+    call(store, tool, &args)
+}
+
+/// Replaces each string `"$N.field"` (or `"$N.a.b"`) with that field of call N's answer.
+fn fill_references(value: &mut Value, answers: &[Value]) -> Result<(), CoreError> {
+    match value {
+        Value::Array(items) => items.iter_mut().try_for_each(|item| fill_references(item, answers)),
+        Value::Object(map) => map.values_mut().try_for_each(|item| fill_references(item, answers)),
+        Value::String(text) => {
+            let Some((number, path)) = text.strip_prefix('$').and_then(|rest| rest.split_once('.')) else {
+                return Ok(());
+            };
+            let Ok(number) = number.parse::<usize>() else { return Ok(()) };
+            let answer = number
+                .checked_sub(1)
+                .and_then(|index| answers.get(index))
+                .ok_or_else(|| CoreError::invalid(format!("'{text}' names a call that hasn't run before this one.")))?;
+            let found = path.split('.').try_fold(answer, |found, key| found.get(key));
+            *value =
+                found.cloned().ok_or_else(|| CoreError::invalid(format!("Call {number}'s answer has no {path}.")))?;
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
 
 /// Runs one tool. `delete_task` is here too, for the command; MCP clients don't see it.
 pub fn call(store: &Arc<ProjectStore>, tool: &str, args: &Value) -> Result<Value, CoreError> {
@@ -298,7 +394,35 @@ pub fn call(store: &Arc<ProjectStore>, tool: &str, args: &Value) -> Result<Value
         "link_task" => link_task(store, &args),
         "unlink_task" => unlink_task(store, &args),
         "import_file" => import_file(store, &args),
+        "get_history" => get_history(store, &args),
+        // Connector links are on the command only until connectors get permissions; agents see
+        // them read-only in `get_task`.
+        "connect_task" => connect_task(store, &args),
+        "connector_state" => connector_state(store, &args),
+        // Projects, lanes, and edits of labels and modules: for connectors and people, on the
+        // command and in batches; not MCP tools yet.
+        "create_project" => create_project(store, &args),
+        "update_project" => update_project(store, &args),
+        "create_lane" => create_lane(store, &args),
+        "update_lane" => update_lane(store, &args),
+        "update_label" => update_label(store, &args),
+        "update_module" => update_module(store, &args),
+        "list_connections" => list_connections(store, &args),
+        "set_connection_state" => set_connection_state(store, &args),
+        "disconnect_task" => {
+            let (context, task) = find_task(store, &args.required("id")?)?;
+            let connector = args.required("connector")?;
+            store.disconnect_task(task.id, connector.clone())?;
+            Ok(json!({ "disconnected": format!("{}-{}", context.project.key, task.number), "connector": connector }))
+        }
+        "restore_change" => {
+            let change = args.required("change")?;
+            store.restore_change(change.clone())?;
+            Ok(json!({ "restored": change }))
+        }
         "delete_task" => delete_task(store, &args),
+        "export_data" => export_data(store, &args),
+        "import_data" => import_data(store, &args),
         other => Err(CoreError::invalid(format!("Unknown tool '{other}'."))),
     }
 }
@@ -407,14 +531,7 @@ impl Context {
         if let Some(lane) = self.lanes.iter().find(|lane| lane.name.to_lowercase() == wanted) {
             return Ok(lane);
         }
-        let status = match wanted.replace(['-', '_'], " ").as_str() {
-            "backlog" => Some(TaskStatus::Backlog),
-            "todo" | "to do" => Some(TaskStatus::Todo),
-            "doing" | "in progress" | "started" => Some(TaskStatus::Doing),
-            "done" | "complete" | "completed" | "closed" => Some(TaskStatus::Done),
-            _ => None,
-        };
-        status.and_then(|status| self.lanes.iter().find(|lane| lane.status == status)).ok_or_else(|| {
+        status_word(&wanted).and_then(|status| self.lanes.iter().find(|lane| lane.status == status)).ok_or_else(|| {
             let names: Vec<&str> = self.lanes.iter().map(|lane| lane.name.as_str()).collect();
             CoreError::invalid(format!("No lane '{wanted}' in {}. Lanes: {}.", self.project.key, names.join(", ")))
         })
@@ -517,21 +634,202 @@ fn parse_kind(text: &str) -> Result<TaskKind, CoreError> {
 fn list_projects(store: &ProjectStore) -> Result<Value, CoreError> {
     let mut projects = Vec::new();
     for project in store.projects(false)? {
-        let context = Context::load(store, project)?;
-        let tasks = store.tasks(context.project.id.clone())?;
-        let open = tasks.iter().filter(|task| task.status != TaskStatus::Done).count();
-        projects.push(json!({
-            "key": context.project.key,
-            "name": context.project.name,
-            "repository": store.project_repository(context.project.id.clone())?,
-            "open_tasks": open,
-            "done_tasks": tasks.len() - open,
-            "lanes": context.lanes.iter().map(|lane| json!({ "name": lane.name, "status": lane.status.as_str() })).collect::<Vec<_>>(),
-            "labels": context.labels.iter().map(|label| label.name.clone()).collect::<Vec<_>>(),
-            "modules": context.modules.iter().map(|module| module.name.clone()).collect::<Vec<_>>(),
-        }));
+        projects.push(project_json(store, project)?);
     }
     Ok(json!(projects))
+}
+
+fn project_json(store: &ProjectStore, project: Project) -> Result<Value, CoreError> {
+    let context = Context::load(store, project)?;
+    let tasks = store.tasks(context.project.id.clone())?;
+    let open = tasks.iter().filter(|task| task.status != TaskStatus::Done).count();
+    Ok(json!({
+        "key": context.project.key,
+        "name": context.project.name,
+        "icon": context.project.icon,
+        "color": context.project.color,
+        "repository": store.project_repository(context.project.id.clone())?,
+        "open_tasks": open,
+        "done_tasks": tasks.len() - open,
+        "lanes": context.lanes.iter().map(|lane| json!({ "name": lane.name, "status": lane.status.as_str() })).collect::<Vec<_>>(),
+        "labels": context.labels.iter().map(|label| label.name.clone()).collect::<Vec<_>>(),
+        "modules": context.modules.iter().map(|module| module.name.clone()).collect::<Vec<_>>(),
+    }))
+}
+
+/// Runs `write` as one transaction (or inside the batch's), so an edit of several fields saves all
+/// of them or none.
+fn together<T>(store: &ProjectStore, write: impl FnOnce() -> Result<T, CoreError>) -> Result<T, CoreError> {
+    let top = store.connection().is_autocommit();
+    if top {
+        store.connection().execute_batch("BEGIN IMMEDIATE")?;
+    }
+    let result = write();
+    if top {
+        let end = if result.is_ok() { "COMMIT" } else { "ROLLBACK" };
+        if let Err(error) = store.connection().execute_batch(end) {
+            let _ = store.connection().execute_batch("ROLLBACK");
+            return Err(error.into());
+        }
+    }
+    result
+}
+
+/// A board lane's type from a word people use: `todo`, `doing`, `in progress`, `done`.
+fn status_word(word: &str) -> Option<TaskStatus> {
+    match word.trim().to_lowercase().replace(['-', '_'], " ").as_str() {
+        "backlog" => Some(TaskStatus::Backlog),
+        "todo" | "to do" => Some(TaskStatus::Todo),
+        "doing" | "in progress" | "started" => Some(TaskStatus::Doing),
+        "done" | "complete" | "completed" | "closed" => Some(TaskStatus::Done),
+        _ => None,
+    }
+}
+
+fn board_status(word: &str) -> Result<TaskStatus, CoreError> {
+    match status_word(word) {
+        Some(TaskStatus::Backlog) => {
+            Err(CoreError::invalid("A project has one backlog; new lanes are todo, doing, or done."))
+        }
+        Some(status) => Ok(status),
+        None => Err(CoreError::invalid(format!("'{word}' is not a lane type: use todo, doing, or done."))),
+    }
+}
+
+fn project_color(color: Option<String>) -> Result<String, CoreError> {
+    let color = color.unwrap_or_default().trim().to_lowercase();
+    if !color.is_empty() && !crate::model::PROJECT_COLORS.contains(&color.as_str()) {
+        return Err(CoreError::invalid(format!(
+            "Unknown project color '{color}'. Use one of: {}.",
+            crate::model::PROJECT_COLORS.join(", ")
+        )));
+    }
+    Ok(color)
+}
+
+fn create_project(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
+    let draft = crate::model::NewProject {
+        key: args.text("key").unwrap_or_default(),
+        icon: args.text("icon").unwrap_or_default(),
+        color: project_color(args.text("color"))?,
+        ..crate::model::NewProject::named(args.required("name")?)
+    };
+    project_json(store, store.create_project_from(draft)?)
+}
+
+fn update_project(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
+    let saved = project_by_key(store, &args.required("project")?)?;
+    let project = Project {
+        name: args.text("name").unwrap_or_else(|| saved.name.clone()),
+        key: args.text("key").unwrap_or_else(|| saved.key.clone()),
+        icon: args.text("icon").unwrap_or_else(|| saved.icon.clone()),
+        notes: args.text("notes").unwrap_or_else(|| saved.notes.clone()),
+        color: project_color(args.text("color"))?,
+        ..saved
+    };
+    project_json(store, store.update_project(project)?)
+}
+
+/// A lane by its name, for editing it: a status word isn't enough here.
+fn named_lane<'a>(context: &'a Context, name: &str) -> Result<&'a Lane, CoreError> {
+    context.lanes.iter().find(|lane| lane.name.eq_ignore_ascii_case(name.trim())).ok_or_else(|| {
+        let names: Vec<&str> = context.lanes.iter().map(|lane| lane.name.as_str()).collect();
+        CoreError::invalid(format!("No lane '{name}' in {}. Lanes: {}.", context.project.key, names.join(", ")))
+    })
+}
+
+fn free_name<'a>(names: impl Iterator<Item = &'a str>, name: &str, what: &str, key: &str) -> Result<(), CoreError> {
+    let mut names = names;
+    if names.any(|other| other.eq_ignore_ascii_case(name.trim())) {
+        return Err(CoreError::invalid(format!("{what} '{}' already exists in {key}.", name.trim())));
+    }
+    Ok(())
+}
+
+/// The board position, counting from 0 after the backlog.
+fn lane_index(args: &Args) -> Result<Option<u32>, CoreError> {
+    args.text("index")
+        .filter(|text| !text.trim().is_empty())
+        .map(|text| text.trim().parse::<u32>().map_err(|_| CoreError::invalid("--index takes a position, 0 or more.")))
+        .transpose()
+}
+
+fn create_lane(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
+    let context = Context::load(store, project_by_key(store, &args.required("project")?)?)?;
+    let name = args.required("name")?;
+    free_name(context.lanes.iter().map(|lane| lane.name.as_str()), &name, "Lane", &context.project.key)?;
+    let status = board_status(&args.required("status")?)?;
+    let index = lane_index(args)?;
+    together(store, || {
+        let lane = store.create_lane(context.project.id.clone(), name, status)?;
+        if let Some(index) = index {
+            store.move_lane(lane.id, index)?;
+        }
+        Ok(())
+    })?;
+    project_json(store, context.project)
+}
+
+fn update_lane(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
+    let context = Context::load(store, project_by_key(store, &args.required("project")?)?)?;
+    let lane = named_lane(&context, &args.required("lane")?)?.clone();
+    let name = args.text("name").filter(|name| !name.trim().eq_ignore_ascii_case(&lane.name));
+    if let Some(name) = &name {
+        let others = context.lanes.iter().filter(|other| other.id != lane.id).map(|other| other.name.as_str());
+        free_name(others, name, "Lane", &context.project.key)?;
+    }
+    let status =
+        args.text("status").filter(|word| !word.trim().is_empty()).map(|word| board_status(&word)).transpose()?;
+    let index = lane_index(args)?;
+    together(store, || {
+        if let Some(name) = name {
+            store.rename_lane(lane.id.clone(), name)?;
+        }
+        if let Some(status) = status.filter(|status| *status != lane.status) {
+            store.set_lane_status(lane.id.clone(), status)?;
+        }
+        if let Some(index) = index {
+            store.move_lane(lane.id.clone(), index)?;
+        }
+        Ok(())
+    })?;
+    project_json(store, context.project)
+}
+
+fn update_label(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
+    let context = Context::load(store, project_by_key(store, &args.required("project")?)?)?;
+    let wanted = args.required("label")?;
+    let id = context.label_ids(std::slice::from_ref(&wanted))?.remove(0);
+    let label = context.labels.iter().find(|label| label.id == id).cloned().ok_or_else(|| CoreError::not_found(&id))?;
+    let name = args.text("name").unwrap_or_else(|| label.name.clone());
+    let others = context.labels.iter().filter(|other| other.id != label.id).map(|other| other.name.as_str());
+    free_name(others, &name, "Label", &context.project.key)?;
+    let color = match args.text("color").map(|color| color.trim().to_lowercase()).filter(|color| !color.is_empty()) {
+        Some(color) if !LABEL_COLORS.contains(&color.as_str()) => {
+            return Err(CoreError::invalid(format!(
+                "Unknown label color '{color}'. Use one of: {}.",
+                LABEL_COLORS.join(", ")
+            )));
+        }
+        Some(color) => color,
+        None => label.color.clone(),
+    };
+    let saved = store.update_label(TaskLabel { name, color, ..label })?;
+    Ok(json!({ "id": saved.id, "project": context.project.key, "name": saved.name, "color": saved.color }))
+}
+
+fn update_module(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
+    let context = Context::load(store, project_by_key(store, &args.required("project")?)?)?;
+    let id =
+        context.module_id(&args.required("module")?)?.ok_or_else(|| CoreError::invalid("'module' is required."))?;
+    let module =
+        context.modules.iter().find(|module| module.id == id).cloned().ok_or_else(|| CoreError::not_found(&id))?;
+    let name = args.text("name").unwrap_or_else(|| module.name.clone());
+    let others = context.modules.iter().filter(|other| other.id != module.id).map(|other| other.name.as_str());
+    free_name(others, &name, "Module", &context.project.key)?;
+    let description = args.text("description").unwrap_or_else(|| module.description.clone());
+    let saved = store.update_module(Module { name, description, ..module })?;
+    Ok(json!({ "id": saved.id, "project": context.project.key, "name": saved.name, "description": saved.description }))
 }
 
 fn list_tasks(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
@@ -596,20 +894,59 @@ fn get_task(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
     let links = store.item_links(Some(task.id.clone()))?;
     value["links"] =
         json!(links.iter().map(|link| format_link_json(store, &task.id, link)).collect::<Result<Vec<_>, _>>()?);
-    value["history"] = json!(
-        store
-            .task_history(task.id.clone())?
-            .into_iter()
-            .map(|change| json!({
+    let outside = store.outside_links(Some(task.id.clone()), None)?;
+    if !outside.is_empty() {
+        value["outside_links"] = json!(
+            outside
+                .iter()
+                .map(|link| json!({ "connector": link.connector, "outside_id": link.outside_id, "url": link.url }))
+                .collect::<Vec<_>>()
+        );
+    }
+    value["history"] = json!(task_history(store, &task, None)?);
+    Ok(value)
+}
+
+/// A task's History as agents see it. `change` (`t12`) is what `restore_change` takes.
+fn task_history(store: &ProjectStore, task: &TaskItem, actor: Option<&str>) -> Result<Vec<Value>, CoreError> {
+    Ok(store
+        .task_history(task.id.clone())?
+        .into_iter()
+        .filter(|change| actor.is_none_or(|actor| change.actor == actor))
+        .map(|change| {
+            let mut entry = json!({
+                "change": format!("t{}", change.seq),
                 "at": change.at,
                 "field": change.field,
                 "from": change.old_value,
                 "to": change.new_value,
                 "actor": change.actor,
-            }))
-            .collect::<Vec<_>>()
-    );
-    Ok(value)
+            });
+            // Only changes from another device have one: `older` ones weren't applied.
+            if !change.outcome.is_empty() {
+                entry["outcome"] = json!(change.outcome);
+            }
+            entry
+        })
+        .collect())
+}
+
+/// `WEB-12`: the task's History. `WEB`: the History of the project itself and its lanes, labels,
+/// cycles, modules, and pins, deletes included (`e12` ids).
+fn get_history(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
+    let id = args.required("id")?;
+    let actor = args.text("actor").filter(|actor| !actor.is_empty());
+    if id.contains('-') {
+        let (context, task) = find_task(store, &id)?;
+        let name = format!("{}-{}", context.project.key, task.number);
+        return Ok(json!({ "id": name, "history": task_history(store, &task, actor.as_deref())? }));
+    }
+    let project = project_by_key(store, &id)?;
+    let entries = crate::db::item_changes(&store.connection(), &project.id)?
+        .into_iter()
+        .filter(|entry| actor.as_deref().is_none_or(|actor| entry["actor"] == actor))
+        .collect::<Vec<_>>();
+    Ok(json!({ "project": project.key, "history": entries }))
 }
 
 fn search_tasks(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
@@ -901,14 +1238,93 @@ fn format_link_json(store: &ProjectStore, perspective_task_id: &str, link: &Item
 }
 
 fn task_key_by_id(store: &ProjectStore, task_id: &str) -> Result<String, CoreError> {
-    for project in store.projects(true)? {
-        for task in store.tasks(project.id.clone())?.into_iter().chain(store.archived_tasks(project.id)?) {
-            if task.id == task_id {
-                return Ok(format!("{}-{}", project.key, task.number));
+    let connection = store.connection();
+    let Ok(task) = crate::db::task(&connection, task_id) else { return Ok(task_id.to_string()) };
+    Ok(format!("{}-{}", crate::db::project(&connection, &task.project_id)?.key, task.number))
+}
+
+fn connection_json(store: &ProjectStore, link: &OutsideLink) -> Result<Value, CoreError> {
+    Ok(json!({
+        "id": task_key_by_id(store, &link.task_id)?,
+        "connector": link.connector,
+        "outside_id": link.outside_id,
+        "url": link.url,
+        "agreed": serde_json::from_str::<Value>(&link.agreed).unwrap_or(Value::Null),
+        "updated_at": link.updated_at,
+    }))
+}
+
+/// Reads or changes what a connector keeps on this device. `set` is an object, or `KEY=VALUE`
+/// texts from the command, where a value that isn't JSON is taken as text. Answers with the state.
+fn connector_state(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
+    let connector = args.required("connector")?;
+    let mut set = std::collections::HashMap::new();
+    let text_value = |value: &str| match serde_json::from_str::<Value>(value) {
+        Ok(_) => value.to_string(),
+        Err(_) => Value::String(value.to_string()).to_string(),
+    };
+    match args.0.get("set") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(map)) => set.extend(map.iter().map(|(key, value)| (key.clone(), value.to_string()))),
+        Some(Value::Array(items)) => {
+            for item in items {
+                let pair = item
+                    .as_str()
+                    .and_then(|text| text.split_once('='))
+                    .ok_or_else(|| CoreError::invalid(format!("--set takes KEY=VALUE, not {item}.")))?;
+                set.insert(pair.0.trim().to_string(), text_value(pair.1));
             }
         }
+        Some(_) => return Err(CoreError::invalid("'set' is an object of keys and values.")),
     }
-    Ok(task_id.to_string())
+    if let Some(position) = args.0.get("position").filter(|value| !value.is_null()) {
+        let seq = match position {
+            Value::String(text) => text.trim().parse::<i64>().ok(),
+            other => other.as_i64(),
+        };
+        let seq = seq.ok_or_else(|| CoreError::invalid("'position' is a change number (`seq`), 0 or more."))?;
+        set.insert("position".into(), seq.to_string());
+    }
+    let unset = args.list("unset").unwrap_or_default();
+    let clear = args.flag("clear");
+    let state = if set.is_empty() && unset.is_empty() && !clear {
+        store.connector_state(connector.clone())?
+    } else {
+        store.set_connector_state(connector.clone(), set, unset, clear)?
+    };
+    let mut values: Map<String, Value> =
+        state.into_iter().map(|(key, value)| (key, serde_json::from_str(&value).unwrap_or(Value::Null))).collect();
+    let position = values.remove("position").unwrap_or(json!(0));
+    Ok(json!({ "connector": normalize_agent(&connector)?, "position": position, "values": values }))
+}
+
+fn connect_task(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
+    let (_, task) = find_task(store, &args.required("id")?)?;
+    let url = args.text("url").unwrap_or_default();
+    let link = store.connect_task(task.id, args.required("connector")?, args.required("outside_id")?, url)?;
+    connection_json(store, &link)
+}
+
+fn list_connections(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
+    let connector = args.text("connector").filter(|name| !name.trim().is_empty());
+    let links = match (args.text("outside_id").filter(|id| !id.trim().is_empty()), args.text("id")) {
+        (Some(outside_id), _) => {
+            let connector = connector.ok_or_else(|| CoreError::invalid("'outside_id' needs 'connector'."))?;
+            store.outside_link(connector, outside_id)?.into_iter().collect()
+        }
+        (None, Some(id)) if !id.trim().is_empty() => {
+            store.outside_links(Some(find_task(store, &id)?.1.id), connector)?
+        }
+        (None, _) => store.outside_links(None, connector)?,
+    };
+    Ok(json!(links.iter().map(|link| connection_json(store, link)).collect::<Result<Vec<_>, _>>()?))
+}
+
+fn set_connection_state(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
+    let (_, task) = find_task(store, &args.required("id")?)?;
+    let agreed = args.text("agreed").ok_or_else(|| CoreError::invalid("'agreed' is required (empty clears)."))?;
+    let link = store.set_outside_state(task.id, args.required("connector")?, agreed)?;
+    connection_json(store, &link)
 }
 
 fn link_task(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
@@ -953,6 +1369,36 @@ fn delete_task(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
     let id = format!("{}-{}", context.project.key, task.number);
     store.delete_task(task.id)?;
     Ok(json!({ "deleted": id }))
+}
+
+/// The command's `export`: the whole store, or one project, in the export file format. Written to
+/// `file` when given, otherwise returned as the answer.
+fn export_data(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
+    let json = match args.text("project").filter(|key| !key.is_empty()) {
+        Some(key) => store.export_project_json(project_by_key(store, &key)?.id)?,
+        None => store.export_json()?,
+    };
+    let exported: Value = serde_json::from_str(&json).map_err(|error| CoreError::invalid(error.to_string()))?;
+    let Some(file) = args.text("file").filter(|file| !file.is_empty()) else { return Ok(exported) };
+    std::fs::write(&file, json)?;
+    let count = |key: &str| exported[key].as_array().map_or(0, Vec::len);
+    Ok(json!({ "exported": file, "projects": count("projects"), "tasks": count("tasks") }))
+}
+
+/// The command's `import`: adds an export file's items, overwriting those with the same id, or with
+/// `replace` deletes everything first.
+fn import_data(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
+    let file = args.required("file")?;
+    let json = std::fs::read_to_string(&file)?;
+    let replace = args.0.get("replace").and_then(Value::as_bool).unwrap_or(false);
+    let mode = if replace { ImportMode::Replace } else { ImportMode::Merge };
+    let summary = store.import_json(json, mode)?;
+    Ok(json!({
+        "imported": file,
+        "mode": if replace { "replace" } else { "merge" },
+        "projects": summary.projects,
+        "tasks": summary.tasks,
+    }))
 }
 
 // MARK: MCP
@@ -1030,6 +1476,21 @@ pub enum Command {
     Help,
     Mcp,
     Tool(&'static str, Value),
+    /// The change feed as JSON lines, from after `since`, without what `skip_device` made; `follow`
+    /// keeps printing new ones. With `connector`, it starts from that connector's saved position
+    /// (unless `since` is given) and leaves out what the connector wrote itself.
+    Changes {
+        since: Option<i64>,
+        follow: bool,
+        skip_device: String,
+        connector: String,
+    },
+    /// Change lines from another device or a connector, read from stdin.
+    Apply,
+    /// Tool calls as JSON lines on stdin, run in one transaction.
+    Batch,
+    /// `openboard connector …`, its words as given.
+    Connector(Vec<String>),
     /// Delete needs `--yes`; without it the command explains instead.
     Refused(String),
 }
@@ -1045,6 +1506,9 @@ fn looks_like_option(value: &str) -> bool {
 /// is taken out before this.
 pub fn parse_command(args: &[String]) -> Result<Command, CoreError> {
     let Some((command, rest)) = args.split_first() else { return Ok(Command::Help) };
+    if command == "connector" {
+        return Ok(Command::Connector(rest.to_vec()));
+    }
     let mut positional = Vec::new();
     let mut options = Map::new();
     let mut index = 0;
@@ -1053,7 +1517,7 @@ pub fn parse_command(args: &[String]) -> Result<Command, CoreError> {
         if let Some(name) = arg.strip_prefix("--") {
             let key = name.replace('-', "_");
             match key.as_str() {
-                "all" | "top" | "yes" | "archived" | "force" | "blocked" => {
+                "all" | "top" | "yes" | "archived" | "force" | "replace" | "follow" | "blocked" | "clear" => {
                     options.insert(key, json!(true));
                 }
                 "no_due" => {
@@ -1077,7 +1541,12 @@ pub fn parse_command(args: &[String]) -> Result<Command, CoreError> {
                         "remove_label" => "remove_labels".to_string(),
                         _ => key,
                     };
-                    if key.ends_with("labels") {
+                    if key == "set" || key == "unset" {
+                        let list = options.entry(key).or_insert_with(|| json!([]));
+                        if let Some(items) = list.as_array_mut() {
+                            items.push(json!(value));
+                        }
+                    } else if key.ends_with("labels") {
                         let list = options.entry(key).or_insert_with(|| json!([]));
                         if let Some(items) = list.as_array_mut() {
                             items.extend(value.split(',').map(|part| json!(part.trim())));
@@ -1133,10 +1602,20 @@ pub fn parse_command(args: &[String]) -> Result<Command, CoreError> {
             }
             "list_tasks"
         }
-        "show" | "history" => {
+        "show" => {
             exactly(1, "show <ID>")?;
             options.insert("id".into(), json!(positional[0]));
             "get_task"
+        }
+        "history" => {
+            exactly(1, "history <ID OR PROJECT> [--actor NAME]")?;
+            options.insert("id".into(), json!(positional[0]));
+            "get_history"
+        }
+        "restore-change" => {
+            exactly(1, "restore-change <CHANGE>")?;
+            options.insert("change".into(), json!(positional[0]));
+            "restore_change"
         }
         "search" => {
             need(1, "search <WORDS> [--limit N]")?;
@@ -1163,6 +1642,40 @@ pub fn parse_command(args: &[String]) -> Result<Command, CoreError> {
             options.insert("project".into(), json!(positional[0]));
             options.insert("name".into(), json!(positional[1..].join(" ")));
             "create_module"
+        }
+        "project-add" => {
+            need(1, "project-add <NAME> [--key WEB] [--icon …] [--color blue]")?;
+            options.insert("name".into(), json!(positional.join(" ")));
+            "create_project"
+        }
+        "project-edit" => {
+            exactly(1, "project-edit <PROJECT> [--name …] [--key …] [--icon …] [--color …] [--notes …]")?;
+            options.insert("project".into(), json!(positional[0]));
+            "update_project"
+        }
+        "lane-add" => {
+            need(2, "lane-add <PROJECT> <NAME> --status todo|doing|done [--index N]")?;
+            options.insert("project".into(), json!(positional[0]));
+            options.insert("name".into(), json!(positional[1..].join(" ")));
+            "create_lane"
+        }
+        "lane-edit" => {
+            exactly(2, "lane-edit <PROJECT> <LANE> [--name …] [--status todo|doing|done] [--index N]")?;
+            options.insert("project".into(), json!(positional[0]));
+            options.insert("lane".into(), json!(positional[1]));
+            "update_lane"
+        }
+        "label-edit" => {
+            exactly(2, "label-edit <PROJECT> <LABEL> [--name …] [--color …]")?;
+            options.insert("project".into(), json!(positional[0]));
+            options.insert("label".into(), json!(positional[1]));
+            "update_label"
+        }
+        "module-edit" => {
+            exactly(2, "module-edit <PROJECT> <MODULE> [--name …] [--description …]")?;
+            options.insert("project".into(), json!(positional[0]));
+            options.insert("module".into(), json!(positional[1]));
+            "update_module"
         }
         "edit" => {
             need(1, "edit <ID> [--title …] [--notes …] [--append-notes …] [--status …] [--priority …] [--label …] …")?;
@@ -1209,6 +1722,38 @@ pub fn parse_command(args: &[String]) -> Result<Command, CoreError> {
             options.insert("link_id".into(), json!(positional[1]));
             "unlink_task"
         }
+        "connect" => {
+            exactly(3, "connect <ID> <CONNECTOR> <OUTSIDE_ID> [--url URL]")?;
+            options.insert("id".into(), json!(positional[0]));
+            options.insert("connector".into(), json!(positional[1]));
+            options.insert("outside_id".into(), json!(positional[2]));
+            "connect_task"
+        }
+        "connections" => {
+            if positional.len() > 1 {
+                return Err(CoreError::invalid(format!(
+                    "Unexpected '{}'. Usage: openboard connections [<ID>] [--connector NAME] [--outside-id ID]",
+                    positional[1]
+                )));
+            }
+            if let Some(id) = positional.first() {
+                options.insert("id".into(), json!(id));
+            }
+            "list_connections"
+        }
+        "connect-state" => {
+            exactly(3, "connect-state <ID> <CONNECTOR> <JSON OBJECT> (empty clears)")?;
+            options.insert("id".into(), json!(positional[0]));
+            options.insert("connector".into(), json!(positional[1]));
+            options.insert("agreed".into(), json!(positional[2]));
+            "set_connection_state"
+        }
+        "disconnect" => {
+            exactly(2, "disconnect <ID> <CONNECTOR>")?;
+            options.insert("id".into(), json!(positional[0]));
+            options.insert("connector".into(), json!(positional[1]));
+            "disconnect_task"
+        }
         "delete" => {
             exactly(1, "delete <ID> --yes")?;
             if options.remove("yes").is_none() {
@@ -1219,6 +1764,84 @@ pub fn parse_command(args: &[String]) -> Result<Command, CoreError> {
             }
             options.insert("id".into(), json!(positional[0]));
             "delete_task"
+        }
+        "changes" => {
+            exactly(0, "changes [--since SEQ] [--follow] [--skip-device ID] [--connector NAME]")?;
+            let since = match options.get("since").and_then(Value::as_str) {
+                Some(text) => Some(
+                    text.parse::<i64>()
+                        .ok()
+                        .filter(|seq| *seq >= 0)
+                        .ok_or_else(|| CoreError::invalid("--since takes a change number (`seq`), 0 or more."))?,
+                ),
+                None => None,
+            };
+            let connector = match options.remove("connector") {
+                Some(Value::String(name)) => normalize_agent(&name)?,
+                _ => String::new(),
+            };
+            let follow = options.remove("follow").is_some();
+            options.remove("since");
+            let skip_device = match options.remove("skip_device") {
+                Some(Value::String(device)) if crate::clock::is_device_id(&device) => device,
+                Some(_) => return Err(CoreError::invalid("--skip-device takes a device id (16 hex characters).")),
+                None => String::new(),
+            };
+            if let Some(other) = options.keys().next() {
+                return Err(CoreError::invalid(format!(
+                    "Unexpected --{}. Usage: openboard changes [--since SEQ] [--follow] [--skip-device ID] [--connector NAME]",
+                    other.replace('_', "-")
+                )));
+            }
+            return Ok(Command::Changes { since, follow, skip_device, connector });
+        }
+        "apply" => {
+            exactly(0, "apply < CHANGES (JSON lines from `openboard changes` on another device)")?;
+            if let Some(other) = options.keys().next() {
+                return Err(CoreError::invalid(format!(
+                    "Unexpected --{}. Usage: openboard apply < CHANGES",
+                    other.replace('_', "-")
+                )));
+            }
+            return Ok(Command::Apply);
+        }
+        "connector-state" => {
+            exactly(1, "connector-state <CONNECTOR> [--position SEQ] [--set KEY=VALUE]… [--unset KEY]… [--clear]")?;
+            options.insert("connector".into(), json!(positional[0]));
+            "connector_state"
+        }
+        "batch" => {
+            exactly(0, "batch < CALLS (JSON lines: {\"tool\": \"update_task\", \"args\": {…}})")?;
+            if let Some(other) = options.keys().next() {
+                return Err(CoreError::invalid(format!(
+                    "Unexpected --{}. Usage: openboard batch < CALLS",
+                    other.replace('_', "-")
+                )));
+            }
+            return Ok(Command::Batch);
+        }
+        "export" => {
+            if let Some(extra) = positional.get(1) {
+                return Err(CoreError::invalid(format!(
+                    "Unexpected '{extra}'. Usage: openboard export [FILE] [--project PROJECT]"
+                )));
+            }
+            if let Some(file) = positional.first() {
+                options.insert("file".into(), json!(file));
+            }
+            "export_data"
+        }
+        "import" => {
+            exactly(1, "import <FILE> [--replace --yes]")?;
+            if options.get("replace").is_some() && options.remove("yes").is_none() {
+                return Ok(Command::Refused(format!(
+                    "--replace deletes everything in the store before loading {}, and can't be undone. \
+                     Run `openboard import {} --replace --yes` to confirm, or leave out --replace to add to it.",
+                    positional[0], positional[0]
+                )));
+            }
+            options.insert("file".into(), json!(positional[0]));
+            "import_data"
         }
         other => return Err(CoreError::invalid(format!("Unknown command '{other}'. Run `openboard help`."))),
     };
@@ -1251,6 +1874,268 @@ mod tests {
 
     fn run(store: &Arc<ProjectStore>, tool: &str, args: Value) -> Result<Value, CoreError> {
         call(store, tool, &args)
+    }
+
+    #[test]
+    fn a_batch_saves_every_call_or_none() {
+        let store = store();
+        let calls = [
+            json!({ "tool": "create_task", "args": { "project": "WEB", "title": "From GitHub", "labels": ["Bug"] } }),
+            json!({ "tool": "connect_task", "args": { "id": "$1.id", "connector": "github", "outside_id": "o/r#1" } }),
+            json!({ "tool": "update_task", "args": { "id": "$1.id", "priority": "high" } }),
+            json!({ "tool": "get_task", "args": { "id": "$1.id" } }),
+        ];
+        let answers = run_batch(&store, &calls).unwrap();
+        assert_eq!(answers.len(), 4);
+        assert_eq!(answers[0]["id"], "WEB-1");
+        // A later call sees what earlier ones wrote, inside the one transaction.
+        assert_eq!(
+            (&answers[3]["priority"], &answers[3]["outside_links"][0]["outside_id"]),
+            (&json!("high"), &json!("o/r#1"))
+        );
+        assert_eq!(store.outside_links(None, None).unwrap().len(), 1);
+
+        // The second call fails: the first is undone too, and the store takes writes again.
+        let calls = [
+            json!({ "tool": "create_task", "args": { "project": "WEB", "title": "Second" } }),
+            json!({ "tool": "connect_task", "args": { "id": "$1.id", "connector": "github", "outside_id": "o/r#1" } }),
+        ];
+        let error = run_batch(&store, &calls).unwrap_err().to_string();
+        assert!(error.contains("Call 2 (connect_task)") && error.contains("Nothing was saved"), "{error}");
+        let open = run(&store, "list_tasks", json!({ "project": "WEB" })).unwrap();
+        assert_eq!(open.as_array().unwrap().len(), 1);
+        run(&store, "create_task", json!({ "project": "WEB", "title": "After" })).unwrap();
+
+        for (calls, expected) in [
+            (vec![json!({ "tool": "delete_task", "args": { "id": "WEB-1" } })], "isn't batched"),
+            (vec![json!({ "args": {} })], "Each line"),
+            (vec![json!({ "tool": "get_task", "args": { "id": "$2.id" } })], "hasn't run"),
+            (
+                vec![json!({ "tool": "list_projects" }), json!({ "tool": "get_task", "args": { "id": "$1.nope" } })],
+                "no nope",
+            ),
+        ] {
+            let error = run_batch(&store, &calls).unwrap_err().to_string();
+            assert!(error.contains(expected), "{error}");
+        }
+        assert!(run_batch(&store, &[]).unwrap().is_empty());
+        assert_eq!(parse_command(&argv("batch")).unwrap(), Command::Batch);
+        assert!(parse_command(&argv("batch|--yes")).is_err());
+    }
+
+    #[test]
+    fn a_connector_keeps_its_place_and_values_and_saves_them_with_its_writes() {
+        let store = store();
+        let empty = run(&store, "connector_state", json!({ "connector": "github" })).unwrap();
+        assert_eq!(empty, json!({ "connector": "github", "position": 0, "values": {} }));
+        let args =
+            json!({ "connector": "GitHub", "position": "7", "set": ["cursor=abc", "count=3", "page={\"next\":2}"] });
+        let state = run(&store, "connector_state", args).unwrap();
+        assert_eq!(
+            state,
+            json!({ "connector": "github", "position": 7,
+            "values": { "cursor": "abc", "count": 3, "page": { "next": 2 } } })
+        );
+        let state =
+            run(&store, "connector_state", json!({ "connector": "github", "unset": ["count", "page"] })).unwrap();
+        assert_eq!(state["values"], json!({ "cursor": "abc" }));
+        for bad in [
+            json!({ "position": -1 }),
+            json!({ "position": "x" }),
+            json!({ "set": ["novalue"] }),
+            json!({ "set": ["=1"] }),
+        ] {
+            let mut args = bad.clone();
+            args["connector"] = json!("github");
+            assert!(run(&store, "connector_state", args).is_err(), "{bad}");
+        }
+        assert!(run(&store, "connector_state", json!({ "connector": "bad name" })).is_err());
+        assert!(
+            store
+                .set_connector_state(
+                    "github".into(),
+                    [("big".into(), format!("\"{}\"", "x".repeat(70_000)))].into(),
+                    vec![],
+                    false
+                )
+                .is_err()
+        );
+
+        // The position goes with the writes of the same batch, or stays with them.
+        let calls = [
+            json!({ "tool": "create_task", "args": { "project": "WEB", "title": "Imported" } }),
+            json!({ "tool": "connector_state", "args": { "connector": "github", "position": 99, "set": { "cursor": "def" } } }),
+            json!({ "tool": "connect_task", "args": { "id": "$1.id", "connector": "github", "outside_id": "" } }),
+        ];
+        assert!(run_batch(&store, &calls).is_err());
+        let state = run(&store, "connector_state", json!({ "connector": "github" })).unwrap();
+        assert_eq!((&state["position"], &state["values"]["cursor"]), (&json!(7), &json!("abc")));
+        run_batch(&store, &calls[..2]).unwrap();
+        let state = run(&store, "connector_state", json!({ "connector": "github" })).unwrap();
+        assert_eq!((&state["position"], &state["values"]["cursor"]), (&json!(99), &json!("def")));
+        assert!(!TOOLS.iter().any(|tool| tool.name == "connector_state"), "for the command only");
+
+        let Command::Tool(tool, args) =
+            parse_command(&argv("connector-state|github|--position|5|--set|a=1|--set|b=x,y|--unset|c|--clear"))
+                .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(tool, "connector_state");
+        assert_eq!(
+            args,
+            json!({ "connector": "github", "position": "5", "set": ["a=1", "b=x,y"], "unset": ["c"], "clear": true })
+        );
+        run(&store, "connector_state", json!({ "connector": "github", "clear": true })).unwrap();
+        assert_eq!(run(&store, "connector_state", json!({ "connector": "github" })).unwrap()["position"], 0);
+    }
+
+    #[test]
+    fn a_connector_reads_the_feed_without_its_own_writes() {
+        let store = store();
+        store.set_actor("github");
+        run(&store, "create_task", json!({ "project": "WEB", "title": "From GitHub" })).unwrap();
+        store.set_actor("cli");
+        run(&store, "create_task", json!({ "project": "WEB", "title": "Made here" })).unwrap();
+        let all = store.changes_for(0, 1000, "", "").unwrap();
+        let others = store.changes_for(0, 1000, "", "github").unwrap();
+        assert!(all.iter().any(|line| line["actor"] == "github"));
+        assert!(!others.is_empty() && others.iter().all(|line| line["actor"] != "github"), "{others:#?}");
+        assert!(others.len() < all.len());
+    }
+
+    #[test]
+    fn projects_lanes_labels_and_modules_are_made_and_edited_from_the_command() {
+        let store = store();
+        let made =
+            run(&store, "create_project", json!({ "name": "Mobile App", "key": "app", "color": "Teal" })).unwrap();
+        assert_eq!((&made["key"], &made["color"]), (&json!("APP"), &json!("teal")));
+        assert!(run(&store, "create_project", json!({ "name": "Other", "key": "APP" })).is_err());
+        assert!(run(&store, "create_project", json!({ "name": "Other", "color": "plaid" })).is_err());
+        let auto = run(&store, "create_project", json!({ "name": "Side Quest" })).unwrap();
+        assert!(!auto["key"].as_str().unwrap().is_empty());
+
+        let edited =
+            run(&store, "update_project", json!({ "project": "APP", "name": "Phone App", "key": "PH" })).unwrap();
+        assert_eq!(
+            (&edited["name"], &edited["key"], &edited["color"]),
+            (&json!("Phone App"), &json!("PH"), &json!("teal"))
+        );
+        assert!(run(&store, "update_project", json!({ "project": "PH", "key": "WEB" })).is_err());
+
+        let lanes = |value: &Value| -> Vec<String> {
+            value["lanes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|lane| format!("{}:{}", lane["name"].as_str().unwrap(), lane["status"].as_str().unwrap()))
+                .collect()
+        };
+        let added =
+            run(&store, "create_lane", json!({ "project": "PH", "name": "Review", "status": "in progress" })).unwrap();
+        assert_eq!(lanes(&added), ["Backlog:backlog", "To Do:todo", "In Progress:doing", "Review:doing", "Done:done"]);
+        let first =
+            run(&store, "create_lane", json!({ "project": "PH", "name": "Inbox", "status": "todo", "index": "0" }))
+                .unwrap();
+        assert_eq!(lanes(&first)[1], "Inbox:todo");
+        for bad in [
+            json!({ "project": "PH", "name": "review", "status": "doing" }),
+            json!({ "project": "PH", "name": "Later", "status": "backlog" }),
+            json!({ "project": "PH", "name": "Later", "status": "someday" }),
+        ] {
+            assert!(run(&store, "create_lane", bad.clone()).is_err(), "{bad}");
+        }
+
+        // A task in the lane follows its new type; name, type, and place change together.
+        run(&store, "create_task", json!({ "project": "PH", "title": "Check", "status": "Review" })).unwrap();
+        let edited = run(
+            &store,
+            "update_lane",
+            json!({ "project": "PH", "lane": "review", "name": "QA", "status": "done", "index": 9 }),
+        )
+        .unwrap();
+        assert_eq!(lanes(&edited).last().unwrap(), "QA:done");
+        let moved = run(&store, "get_task", json!({ "id": "PH-1" })).unwrap();
+        assert_eq!((&moved["lane"], &moved["status"]), (&json!("QA"), &json!("done")));
+        assert!(run(&store, "update_lane", json!({ "project": "PH", "lane": "doing" })).is_err(), "edits name a lane");
+        // A refused part leaves the rest unsaved.
+        assert!(
+            run(
+                &store,
+                "update_lane",
+                json!({ "project": "PH", "lane": "QA", "name": "Shipped", "status": "backlog" })
+            )
+            .is_err()
+        );
+        assert!(
+            lanes(&run(&store, "update_lane", json!({ "project": "PH", "lane": "QA" })).unwrap())
+                .contains(&"QA:done".to_string())
+        );
+
+        let label = run(
+            &store,
+            "update_label",
+            json!({ "project": "WEB", "label": "bug", "name": "Defect", "color": "orange" }),
+        )
+        .unwrap();
+        assert_eq!((&label["name"], &label["color"]), (&json!("Defect"), &json!("orange")));
+        assert!(run(&store, "update_label", json!({ "project": "WEB", "label": "Defect", "name": "design" })).is_err());
+        assert!(run(&store, "update_label", json!({ "project": "WEB", "label": "Defect", "color": "plaid" })).is_err());
+        let module =
+            run(&store, "update_module", json!({ "project": "WEB", "module": "launch", "description": "v1" })).unwrap();
+        assert_eq!((&module["name"], &module["description"]), (&json!("Launch"), &json!("v1")));
+        assert!(run(&store, "update_module", json!({ "project": "WEB", "module": "Nope" })).is_err());
+
+        for tool in ["create_project", "update_project", "create_lane", "update_lane", "update_label", "update_module"]
+        {
+            assert!(!TOOLS.iter().any(|listed| listed.name == tool), "{tool} is for the command only");
+        }
+        let Command::Tool(tool, args) =
+            parse_command(&argv("lane-add|WEB|Code|Review|--status|doing|--index|2")).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(
+            (tool, args),
+            ("create_lane", json!({ "project": "WEB", "name": "Code Review", "status": "doing", "index": "2" }))
+        );
+        let Command::Tool(tool, args) = parse_command(&argv("project-add|Mobile|App|--key|APP")).unwrap() else {
+            panic!()
+        };
+        assert_eq!((tool, args), ("create_project", json!({ "name": "Mobile App", "key": "APP" })));
+        assert!(parse_command(&argv("lane-edit|WEB")).is_err());
+        assert!(parse_command(&argv("label-edit|WEB|Bug|extra")).is_err());
+    }
+
+    #[test]
+    fn export_and_import_go_through_a_file() {
+        let store = store();
+        run(&store, "create_task", json!({ "project": "WEB", "title": "Ship it", "labels": ["Bug"] })).unwrap();
+        let dir = std::env::temp_dir().join(format!("openboard-export-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("backup.json").to_string_lossy().into_owned();
+
+        // Without a file the export is the answer itself; with one it's written and summed up.
+        let answer = run(&store, "export_data", json!({})).unwrap();
+        assert_eq!(answer["format"], "openboard");
+        let written = run(&store, "export_data", json!({ "file": file, "project": "WEB" })).unwrap();
+        assert_eq!((written["projects"].as_u64(), written["tasks"].as_u64()), (Some(1), Some(1)));
+        assert!(run(&store, "export_data", json!({ "project": "NOPE" })).is_err());
+
+        let empty = ProjectStore::open(IN_MEMORY.into()).unwrap();
+        let imported = run(&empty, "import_data", json!({ "file": file })).unwrap();
+        assert_eq!((imported["mode"].as_str(), imported["tasks"].as_u64()), (Some("merge"), Some(1)));
+        let task = run(&empty, "get_task", json!({ "id": "WEB-1" })).unwrap();
+        assert_eq!((task["title"].as_str(), task["labels"][0].as_str()), (Some("Ship it"), Some("Bug")));
+
+        // Replace drops what the file doesn't have.
+        run(&empty, "create_task", json!({ "project": "WEB", "title": "Only here" })).unwrap();
+        run(&empty, "import_data", json!({ "file": file, "replace": true })).unwrap();
+        assert!(run(&empty, "get_task", json!({ "id": "WEB-2" })).is_err());
+
+        assert!(run(&empty, "import_data", json!({ "file": dir.join("missing.json") })).is_err());
+        assert!(!TOOLS.iter().any(|tool| tool.name == "export_data" || tool.name == "import_data"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1402,6 +2287,9 @@ mod tests {
         assert_eq!(run(&store, "list_tasks", json!({ "project": "WEB" })).unwrap().as_array().unwrap().len(), 1);
         assert_eq!(run(&store, "delete_task", json!({ "id": "WEB-1" })).unwrap()["deleted"], "WEB-1");
         assert!(!TOOLS.iter().any(|tool| tool.name == "delete_task"));
+        for tool in ["connect_task", "list_connections", "set_connection_state", "disconnect_task"] {
+            assert!(!TOOLS.iter().any(|listed| listed.name == tool), "{tool} is for the command only");
+        }
     }
 
     fn argv(line: &str) -> Vec<String> {
@@ -1579,9 +2467,59 @@ mod tests {
             parse_command(&argv("delete|WEB-1|--yes")).unwrap(),
             Command::Tool("delete_task", json!({ "id": "WEB-1" }))
         );
+        assert_eq!(parse_command(&argv("export")).unwrap(), Command::Tool("export_data", json!({})));
+        assert_eq!(
+            parse_command(&argv("export|backup.json|--project|WEB")).unwrap(),
+            Command::Tool("export_data", json!({ "file": "backup.json", "project": "WEB" }))
+        );
+        assert!(parse_command(&argv("export|a.json|b.json")).is_err());
+        assert_eq!(
+            parse_command(&argv("import|backup.json")).unwrap(),
+            Command::Tool("import_data", json!({ "file": "backup.json" }))
+        );
+        assert!(matches!(parse_command(&argv("import|backup.json|--replace")).unwrap(), Command::Refused(_)));
+        assert_eq!(
+            parse_command(&argv("import|backup.json|--replace|--yes")).unwrap(),
+            Command::Tool("import_data", json!({ "file": "backup.json", "replace": true }))
+        );
+        assert!(parse_command(&argv("import")).is_err());
+        assert_eq!(
+            parse_command(&argv("changes")).unwrap(),
+            Command::Changes { since: None, follow: false, skip_device: String::new(), connector: String::new() }
+        );
+        assert_eq!(
+            parse_command(&argv("changes|--connector|GitHub")).unwrap(),
+            Command::Changes { since: None, follow: false, skip_device: String::new(), connector: "github".into() }
+        );
+        assert!(parse_command(&argv("changes|--connector|no way")).is_err());
+        assert_eq!(
+            parse_command(&argv("changes|--skip-device|0123456789abcdef")).unwrap(),
+            Command::Changes {
+                since: None,
+                follow: false,
+                skip_device: "0123456789abcdef".into(),
+                connector: String::new()
+            }
+        );
+        assert!(parse_command(&argv("changes|--skip-device|me")).is_err());
+        assert_eq!(parse_command(&argv("apply")).unwrap(), Command::Apply);
+        assert!(parse_command(&argv("apply|file.jsonl")).is_err());
+        assert_eq!(
+            parse_command(&argv("changes|--since|42|--follow")).unwrap(),
+            Command::Changes { since: Some(42), follow: true, skip_device: String::new(), connector: String::new() }
+        );
+        assert!(parse_command(&argv("changes|--since|-1")).is_err());
+        assert!(parse_command(&argv("changes|--since|x")).is_err());
+        assert!(parse_command(&argv("changes|--all")).is_err());
+        assert!(parse_command(&argv("changes|extra")).is_err());
         assert!(parse_command(&argv("add|WEB")).is_err());
         assert!(parse_command(&argv("edit|WEB-1|--title")).is_err());
         assert!(parse_command(&argv("frobnicate")).is_err());
+        let Command::Tool(tool, args) = parse_command(&argv("history|WEB-3|--actor|codex")).unwrap() else { panic!() };
+        assert_eq!((tool, &args), ("get_history", &json!({ "id": "WEB-3", "actor": "codex" })));
+        let Command::Tool(tool, args) = parse_command(&argv("restore-change|t12")).unwrap() else { panic!() };
+        assert_eq!((tool, &args), ("restore_change", &json!({ "change": "t12" })));
+        assert!(parse_command(&argv("restore-change")).is_err());
     }
 
     #[test]
@@ -1613,7 +2551,9 @@ mod tests {
                 "archive_task",
                 "restore_task",
                 "link_task",
-                "unlink_task"
+                "unlink_task",
+                "get_history",
+                "restore_change"
             ]
         );
 

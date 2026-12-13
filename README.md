@@ -202,6 +202,16 @@ rules, for people and agents changing it.
 
 Issues and pull requests are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## Repo activity
+
+![OpenBoard Repo Activity](https://repobeats.axiom.co/api/embed/c986704891da7946e12423e900b9b187aec0a350.svg "Repobeats analytics image")
+
+## The people behind OpenBoard
+
+<a href="https://github.com/igorsyrbu/openboard/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=igorsyrbu/openboard" alt="OpenBoard contributors">
+</a>
+
 ## License
 
 [MIT](LICENSE)

@@ -33,6 +33,15 @@ openboard add WEB "Title" [--notes …] [--status todo] [--priority high] [--typ
               [--due 2026-12-01] [--label Bug] [--label Design] [--module Launch] [--top]
 openboard label-add WEB "Perf" [--color orange]     create a label in a project
 openboard module-add WEB "Checkout" [--description …] create a module in a project
+openboard label-edit WEB Bug [--name …] [--color …] rename or recolor a label
+openboard module-edit WEB Launch [--name …] [--description …]
+openboard project-add "Mobile App" [--key APP] [--icon …] [--color teal]
+openboard project-edit WEB [--name …] [--key …] [--icon …] [--color …] [--notes …]
+openboard lane-add WEB Review --status doing [--index N]
+                                                    a board lane (todo, doing, done); N counts from
+                                                    0 after the backlog
+openboard lane-edit WEB Review [--name …] [--status …] [--index N]
+                                                    tasks in it follow a new status
 openboard edit WEB-12 [--title …] [--notes …] [--append-notes …] [--status doing]
               [--priority …] [--type …] [--due 2026-12-01 | --no-due]
               [--commit-id abc1234 | --no-commit-id]
@@ -46,12 +55,62 @@ openboard move WEB-12 "In Progress"                 same as edit --status
 openboard done WEB-12                               move to the Done lane
 openboard archive WEB-12                            hide it from the board; kept, with its history
 openboard restore WEB-12                            bring an archived item back to its lane
+openboard history WEB-12 [--actor codex]            the item's History; each entry has a `change` id
+openboard history WEB [--actor codex]               History of the project, its lanes, labels, modules
+openboard restore-change t12                        set back the value that History entry set, as a
+                                                    new edit (brings back an item deleted elsewhere)
 openboard link WEB-12 blocks WEB-15                 link items (`blocks`, `relates`) or add `evidence` (<url-or-path>)
 openboard unlink WEB-12 <link-id>                   remove a link by its id from `show`
+openboard connect WEB-12 github "o/r#24" [--url …]  for connectors (command only): tie an item to one
+                                                    outside item per connector (again moves it)
+openboard connections [WEB-12] [--connector github] [--outside-id "o/r#24"]
+                                                    outside links; with --outside-id, the item it's tied to
+openboard connect-state WEB-12 github '{"title":"…"}'
+                                                    what both sides last agreed on ('' clears)
+openboard disconnect WEB-12 github                  untie it; nothing changes over there
 openboard delete WEB-12 --yes                       delete for good (no undo); prefer archive
+openboard export [FILE] [--project WEB]             all data, or one project, as an export file
+                                                    (printed when there is no FILE)
+openboard import FILE [--replace --yes]             add an export file's items (same ids are
+                                                    overwritten); --replace deletes everything first
 openboard import-file WEB export.csv                import Jira CSV, Linear CSV, or GitHub gh JSON offline
+openboard changes [--since SEQ] [--follow] [--skip-device ID] [--connector NAME]
+                                                    every change after SEQ, one JSON line each
+                                                    (--follow keeps printing new ones; leave out
+                                                    what device ID made), for sync and connectors;
+                                                    --connector starts at its saved position and
+                                                    leaves out its own writes (OPENBOARD_ACTOR=NAME)
+openboard connector-state github [--position SEQ] [--set KEY=VALUE]… [--unset KEY]… [--clear]
+                                                    what a connector keeps on this device: its place
+                                                    in the feed and small values (not synced or
+                                                    exported); in a batch it saves with the writes
+openboard apply < CHANGES                           apply change lines from another device: per
+                                                    field the newest edit wins, older ones are kept
+                                                    in History
+openboard batch < CALLS                             many calls, one transaction: JSON lines like
+                                                    {"tool": "update_task", "args": {"id": "WEB-12", …}};
+                                                    "$1.id" is call 1's answer's id; the first failure
+                                                    saves nothing (no delete, export, or import)
+openboard connector list | show ID                  installed connectors, their settings and last run
+openboard connector add FOLDER [--yes]              shows what it asks for; --yes adds it (an update
+                                                    keeps its settings and secrets)
+openboard connector set ID KEY [VALUE] [--project P] [--unset]
+                                                    a setting; a secret is read from stdin
+openboard connector enable|disable ID [--project P] turn it, or its work for a project, on or off
+openboard connector every ID 10m|"0 9 * * 1-5"|default
+                                                    run a scheduled connector less often, or at the
+                                                    times of a cron line (local time)
+openboard connector run ID [--check | --options NAME | --action ID [--input PATH]]
+openboard connector log ID | remove ID --yes
+openboard connector serve                           run turned-on connectors by their mode until stopped
+                                                    (when the app isn't open; one of the two at a time)
 openboard mcp                                       run as an MCP server on stdin and stdout
 ```
+
+A connector is a folder with `connector.json` and a program, kept beside the store (`Connectors/`).
+When it runs, it gets `OPENBOARD` (this command), `OPENBOARD_STORE`, `OPENBOARD_CONNECTOR`, and
+`OPENBOARD_ACTOR` set to its id, its settings as JSON on stdin, and may only make the calls its
+permissions allow (`read`, `write-tasks`, `links`, `create`, `delete`, `apply`).
 
 Notes are Markdown (headings, lists, `- [ ]` checklists, quotes, code, bold, italic, links); the app shows them formatted.
 
@@ -66,9 +125,12 @@ while MCP records the client's `clientInfo.name` and app edits record `""`.
 
 Add it to Claude Code with `claude mcp add openboard -- openboard mcp`. Tools: `set_project_repository`, `list_projects`,
 `list_tasks`, `get_task`, `search_tasks`, `create_task`, `create_tasks`, `create_label`, `create_module`,
-`update_task`, `claim_task`, `release_task`, `archive_task`, `restore_task`, `link_task`, `unlink_task`. They take the same fields as the command, in
-snake_case (`append_notes`, `add_labels`, `include_done`, `archived`, `agent_session`, `blocked`). There is no delete tool: archive instead, which the user
-can undo in the app.
+`update_task`, `claim_task`, `release_task`, `archive_task`, `restore_task`, `link_task`, `unlink_task`,
+`get_history`, `restore_change`. They take the same fields as the command, in snake_case (`append_notes`,
+`add_labels`, `include_done`, `archived`, `agent_session`, `blocked`). There is no delete tool: archive instead, which
+the user can undo in the app. Export, import, connector links (`connect` and the rest), and creating or editing
+projects and lanes (and editing labels and modules) are on the command only;
+`get_task` shows an item's `outside_links`.
 
 ## Claiming work
 
@@ -110,7 +172,7 @@ Rust core plus a SwiftUI app, local SQLite data, no server, no Xcode project.
 
 - `core/` Rust crate `openboard-core`: models, rules, SQLite (`rusqlite`, bundled), JSON export and import. All logic and validation live here.
   - `src/store.rs` the `ProjectStore` object exported to Swift; task edits record a `TaskChange` each (the task's history). `src/db.rs` schema migrations and queries. `src/transfer.rs` export and import. `src/search.rs` the ⌘K search: every word must match somewhere (title, notes, id, labels, module, cycle, project), ranked, any script.
-  - `src/agent.rs` what agents use: tools (`list_projects`, `list_tasks`, `get_task`, `search_tasks`, `create_task`, `update_task`, `claim_task`, `release_task`, `archive_task`, `restore_task`, plus `delete_task` for the command only: agents archive instead) that take names people see (`WEB-12`, lane names, label names), the MCP handler, and the command-line parser. `src/bin/openboard.rs` is the `openboard` command (`openboard mcp` serves MCP on stdio). The first part of `AGENTS.md` (above its marker line) is the guide built into the binary (`openboard help`, MCP `instructions`), so keep it in step with the tools.
+  - `src/agent.rs` what agents use: tools (`list_projects`, `list_tasks`, `get_task`, `search_tasks`, `create_task`, `update_task`, `claim_task`, `release_task`, `archive_task`, `restore_task`, `link_task`, `unlink_task`, the connector links for the command only (`connect_task`, `list_connections`, `set_connection_state`, `disconnect_task`, kept in `outside_link`; `get_task` shows them), `get_history`, `restore_change`, plus `delete_task` for the command only: agents archive instead) that take names people see (`WEB-12`, lane names, label names), the MCP handler, and the command-line parser. `src/bin/openboard.rs` is the `openboard` command (`openboard mcp` serves MCP on stdio). The first part of `AGENTS.md` (above its marker line) is the guide built into the binary (`openboard help`, MCP `instructions`), so keep it in step with the tools.
 - `Sources/OpenBoardCore/` and `Sources/OpenBoardCoreFFI/include/` are generated by `build.sh` (UniFFI). Never edit them; they are git-ignored.
 - `Sources/OpenBoard/` the SwiftUI app. `AppModel.swift` holds state and calls the store (projects, labels, modules, and lanes in `AppModel+Projects.swift`; work items, export, and import in `AppModel+Tasks.swift`); views stay thin. The loaded arrays are written only in `AppModel.swift` (`reload`, the `replaceLocally` helpers), and `attempt` wraps every store call so a failure shows as `errorMessage`. `Entry.swift` is `@main`: the app, or the agent command when started as `openboard`.
   - Window (`ContentView.swift`): no title bar and no split view. The sidebar and the page sit side by side on one background (sidebar material plus the project theme); the page is a rounded card inset by the page frame (Settings > Appearance, ⌥⌘F), so sidebar and frame read as one surface. The sidebar resizes by its edge (210 to 320 pt) and hides with ⌘S (`model.isSidebarVisible`); hidden, it takes the traffic lights with it and peeks in from the left edge. The selected work item opens in `TaskPanel` (`TaskDetailView.swift`) on the right, on the same background, with Details and History tabs. Title and notes save after a 2 s pause, on Return, on leaving the field, or with the ✓ that shows while they're unsaved; everything else saves at once. The store folds a title or notes change into the previous one to the same field within a minute (`record_text`), so History shows one entry per edit. Replacing the `.sidebar` command group drops groups placed `before: .sidebar`, so the View menu items all live in one `CommandGroup(replacing: .sidebar)`.
@@ -118,7 +180,7 @@ Rust core plus a SwiftUI app, local SQLite data, no server, no Xcode project.
   - Board dragging (`BoardDrag.swift`) is a plain `DragGesture`, not system drag and drop: the lifted card is a live overlay. On release the task moves at once (lanes reflow while the overlay glides, 0.17 s on a timing curve, not a spring, so it ends on time), the real card waits invisible in its slot, and it takes the overlay's place in the same frame. System drag and drop drops its image on mouse-up and the card reappears elsewhere, which reads as a jump. Lane items carry their own bottom gap instead of stack spacing, so a collapsed dragged card leaves no gap. `tools/snap.sh` logs `DROP` lines; every gap must be 0.
   - The Dock icon (`DockIcon.swift`) is always set at run time (256 px in an 8-bit context, 256 KB), even when it matches the icon `build.sh` baked in (`OAIconStyle`, `OAIconLook`), so it never shows in macOS 26's gray box for icons it can't use as they are. The bundle's `.icns` (`AppIconBundleArt`) stays out of that box too: full-color PNGs (macOS 26 boxes grayscale ones), the tile on the 824-in-1024 grid, no shadow or outline. Check with `NSWorkspace.shared.icon(forFile:)` on a fresh copy with its own bundle id (icons are cached).
   - App icons: 10 drawn styles in black and white, each in a Light look (white tile) and a Dark look (black tile), in `AppIconArt.swift` (shared with `tools/make_icon.swift`, so SwiftUI only, no SF Symbols: their license bars icon use). Settings › Icon picks style and look; the look is the user's choice and doesn't follow the system's dark mode. `DockIcon.swift` shows the choice in the Dock. `build.sh` bakes the choice (or `APP_ICON=<style>`, `APP_ICON_LOOK=light|dark`) into the `.icns`.
-  - Settings: keys, defaults, and option enums in `Settings.swift`; the window in `SettingsView.swift`, laid out like System Settings: the panes in a fixed 200 pt sidebar under a search field (⌘F), the pane on the right on one surface with its title (the toolbar background is hidden), in a 720 by 560 window; a pane taller than that scrolls. The sidebar doesn't resize or fold: `navigationSplitViewColumnWidth` (min = max; it only takes effect as the sidebar's outermost modifier) fixes its width, and `FixedSidebar` (`AppKit/`) keeps the AppKit split view item from collapsing, which SwiftUI turns back on as it updates. `SettingsCatalog.swift` lists every control with its label, pane, and search keywords; the window takes its labels from it and each row carries `.settingAnchor` (an id to scroll to and the highlight). Typing in the sidebar lists the matches by pane, and picking one, or Return for the first, opens its pane, scrolls to the row, and highlights it; ⌘K finds settings too and hands one over through `model.revealedSetting`. `SETTINGS` lines check both; per-project name, key, icon, color, and labels in `ProjectSettingsView.swift`; its Save and Edit Theme… write the project, renamed labels, and a typed new label in one transaction (`save_project_settings`), so a refused key writes none of it and the typed text stays. Views read settings with `@AppStorage`; the model reads `model.defaults`. Test runs use their own cleared defaults suite.
+  - Settings: keys, defaults, and option enums in `Settings.swift`; the window in `SettingsView.swift`, laid out like System Settings: the panes in a fixed 200 pt sidebar under a search field (⌘F), the pane on the right on one surface with its title (the toolbar background is hidden), in a 720 by 560 window; a pane taller than that scrolls. The sidebar doesn't resize or fold: `navigationSplitViewColumnWidth` (min = max; it only takes effect as the sidebar's outermost modifier) fixes its width, and `FixedSidebar` (`AppKit/`) keeps the AppKit split view item from collapsing, which SwiftUI turns back on as it updates. `SettingsCatalog.swift` lists every control with its label, pane, and search keywords; the window takes its labels from it and each row carries `.settingAnchor` (an id to scroll to and the highlight). Typing in the sidebar lists the matches by pane, and picking one, or Return for the first, opens its pane, scrolls to the row, and highlights it; ⌘K finds settings too and hands one over through `model.revealedSetting`. `SETTINGS` lines check both; per-project name, key, icon, color, and labels in `ProjectSettingsView.swift`; its Save and Edit Theme… write the project, renamed labels, and a typed new label in one transaction (`save_project_settings`), so a refused key writes none of it and the typed text stays. Views read settings with `@AppStorage`; the model reads `model.defaults`. Test runs use their own cleared defaults suite. Connectors: Settings › Connectors (`ConnectorsSettings.swift`, the manifest-drawn fields in `ConnectorFields.swift`, per project in `ProjectConnectors.swift`) goes through `AppModel+Connectors.swift` to the core's `ConnectorHub` (`core/src/connector/app.rs`); the app runs the scheduler while it's open unless `openboard connector serve` holds it, polls `generation()` in its 1 s loop, and adds each connector's fields to `SettingEntry.connectorEntries` for search and ⌘K.
   - Design: task ids like `WEB-12`, type icons, colored state icons, signal-bar priorities, bordered property chips, Filters and Display menus, cycles and modules. Keep it lean: no members, views, pages, or analytics dashboards.
 - `linux/` the Linux app, crate `openboard-linux`: GTK 4 through `gtk4-rs`, no libadwaita, on the same core by path. One executable, `openboard`: the window without arguments, the agent command with them.
   - `main.rs` holds `State` and `App`. There is no widget state to keep in step: `App::refresh` reloads from the store and rebuilds sidebar, page, and task panel on the next idle (a board is a few hundred widgets). Scroll positions survive through named `Adjustment`s (`App::adjustment`); the task panel is rebuilt only when what it shows changes (`panel::Key`), so typing and focus survive, and its fields save by reading the task at that moment (`App::edit_task`), never a copy from when the widget was built.

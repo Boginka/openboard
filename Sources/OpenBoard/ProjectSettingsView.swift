@@ -79,6 +79,8 @@ struct ProjectSettingsView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
 
+                ProjectConnectorsSection(model: model, projectID: draft.id)
+
                 Section("Labels") {
                     ForEach(labels, id: \.id) { label in
                         LabelRow(model: model, label: label, name: Binding(

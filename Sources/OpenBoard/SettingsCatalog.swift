@@ -8,6 +8,7 @@ extension SettingsTab {
         case .sidebar: "Sidebar"
         case .board: "Board"
         case .data: "Data"
+        case .connectors: "Connectors"
         case .icon: "Icon"
         }
     }
@@ -19,6 +20,7 @@ extension SettingsTab {
         case .sidebar: "sidebar.left"
         case .board: "rectangle.split.3x1"
         case .data: "externaldrive"
+        case .connectors: "puzzlepiece.extension"
         case .icon: "app.dashed"
         }
     }
@@ -151,6 +153,9 @@ extension SettingEntry {
     static let doneWindow = SettingEntry(
         id: SettingKey.doneWindow, pane: .board, title: "Done lanes show",
         keywords: "finished completed hide old " + options(DoneWindow.self, \.title))
+    static let swimlanes = SettingEntry(
+        id: SettingKey.swimlanes, pane: .board, title: "Swimlanes",
+        keywords: "group row kanban " + options(SwimlaneGroup.self, \.title))
 
     // Data
     static let dataFile = SettingEntry(
@@ -174,14 +179,23 @@ extension SettingEntry {
         id: SettingKey.appIcon, pane: .icon, title: "App icon", section: appIconSection,
         keywords: "dock style " + options(AppIconStyle.self, \.title))
 
-    /// Every pane, then every control, in window order.
-    static let all: [SettingEntry] = SettingsTab.allCases.map { pane in
+    /// Every pane, every control, then the installed connectors' settings, in window order.
+    static var all: [SettingEntry] { fixed + connectorEntries }
+
+    /// Each installed connector's settings, so search and ⌘K find "GitHub token". Set when the
+    /// connectors load (`AppModel.reloadConnectors`).
+    static var connectorEntries: [SettingEntry] = []
+
+    /// The id of a connector's setting row.
+    static func connectorID(_ connector: String, _ key: String) -> String { "connector.\(connector).\(key)" }
+
+    private static let fixed: [SettingEntry] = SettingsTab.allCases.map { pane in
         SettingEntry(id: paneID(pane), pane: pane, title: "\(pane.title) Settings", keywords: "preferences")
     } + [
         launchPage, newTaskPosition, commitDestination, confirmDeletes,
         appearance, accent, interfaceStyle, density, pageFrame, pageFrameWidth, pageCornerRadius, pageFrameInFullScreen,
         sidebarAutoHides, themeTint, swipeBetweenProjects, sidebarShowsPlanning,
-        cardStyle, showTaskID, showPriority, showLabels, showDueDate, showModule, showBacklogColumn, doneWindow,
+        cardStyle, showTaskID, showPriority, showLabels, showDueDate, showModule, showBacklogColumn, swimlanes, doneWindow,
         dataFile, automaticBackups, lastBackup, transfer,
         appIconLook, appIcon,
     ]
@@ -204,6 +218,12 @@ extension View {
     func settingAnchor(_ entry: SettingEntry) -> some View {
         modifier(SettingAnchor(id: entry.id))
             .id(entry.id)
+    }
+
+    /// The same for a row made at run time, such as a connector's setting.
+    func settingAnchor(id: String) -> some View {
+        modifier(SettingAnchor(id: id))
+            .id(id)
     }
 }
 

@@ -17,6 +17,7 @@ enum SettingKey {
     static let showBacklogColumn = "showBacklogColumn"
     static let workLayout = "workLayout"
     static let doneWindow = "doneWindow"
+    static let swimlanes = "swimlanes"
     static let launchPage = "launchPage"
     static let lastProjectID = "lastProjectID"
     static let newTaskPosition = "newTaskPosition"
@@ -54,6 +55,7 @@ enum SettingKey {
             showBacklogColumn: true,
             workLayout: WorkLayout.kanban.rawValue,
             doneWindow: DoneWindow.month.rawValue,
+            swimlanes: SwimlaneGroup.none.rawValue,
             launchPage: LaunchPage.lastProject.rawValue,
             newTaskPosition: NewTaskPosition.bottom.rawValue,
             confirmDeletes: true,
@@ -203,6 +205,21 @@ enum WorkLayout: String, CaseIterable, Identifiable {
         switch self {
         case .kanban: "rectangle.split.3x1"
         case .list: "list.bullet"
+        }
+    }
+}
+
+enum SwimlaneGroup: String, CaseIterable, Identifiable {
+    case none, module, priority, label
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .none: "None"
+        case .module: "Module"
+        case .priority: "Priority"
+        case .label: "Label"
         }
     }
 }

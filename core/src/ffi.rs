@@ -236,6 +236,7 @@ fn dispatch(store: &ProjectStore, method: &str, args: &Value) -> Result<Result<V
         )),
         "archived_tasks" => to_json(store.archived_tasks(a.get("project_id")?)),
         "task_history" => to_json(store.task_history(a.get("task_id")?)),
+        "restore_change" => to_json(store.restore_change(a.get("change")?)),
 
         "item_links" => to_json(store.item_links(a.get("task_id")?)),
         "create_item_link" => to_json(store.create_item_link(
@@ -246,6 +247,25 @@ fn dispatch(store: &ProjectStore, method: &str, args: &Value) -> Result<Result<V
         )),
         "delete_item_link" => to_json(store.delete_item_link(a.get("id")?)),
         "blocked_task_ids" => to_json(store.blocked_task_ids(a.get("project_id")?)),
+        "outside_links" => to_json(store.outside_links(a.get("task_id")?, a.get("connector")?)),
+        "outside_link" => to_json(store.outside_link(a.get("connector")?, a.get("outside_id")?)),
+        "connect_task" => to_json(store.connect_task(
+            a.get("task_id")?,
+            a.get("connector")?,
+            a.get("outside_id")?,
+            a.optional::<String>("url")?.unwrap_or_default(),
+        )),
+        "set_outside_state" => {
+            to_json(store.set_outside_state(a.get("task_id")?, a.get("connector")?, a.get("agreed")?))
+        }
+        "disconnect_task" => to_json(store.disconnect_task(a.get("task_id")?, a.get("connector")?)),
+        "connector_state" => to_json(store.connector_state(a.get("connector")?)),
+        "set_connector_state" => to_json(store.set_connector_state(
+            a.get("connector")?,
+            a.optional("set")?.unwrap_or_default(),
+            a.optional("unset")?.unwrap_or_default(),
+            a.optional("clear")?.unwrap_or_default(),
+        )),
 
         "search" => to_json(store.search(a.get("query")?, a.get("limit")?)),
         "search_tasks" => to_json(store.search_tasks(a.get("query")?, a.get("limit")?)),
@@ -402,11 +422,55 @@ mod tests {
 
         let history = ok(call(&store, "task_history", &json!({ "task_id": saved["id"] })));
         assert!(history.as_array().unwrap().iter().any(|change| change["field"] == "priority"));
+        // Each entry carries its number; restoring the title entry sets that title again.
+        let seq = history.as_array().unwrap().iter().find(|change| change["field"] == "title").unwrap()["seq"].clone();
+        assert!(ok(call(&store, "restore_change", &json!({ "change": format!("t{seq}") }))).is_null());
+        assert!(call(&store, "restore_change", &json!({ "change": "t0" })).get("error").is_some());
 
         let exported = ok(call(&store, "export_json", &Value::Null));
         let fresh = self::store();
         let summary = ok(call(&fresh, "import_json", &json!({ "json": exported, "mode": "replace" })));
         assert_eq!(summary, json!({ "projects": 1, "tasks": 1 }));
+    }
+
+    #[test]
+    fn links_items_to_each_other_and_to_outside_items() {
+        let store = store();
+        let project = ok(call(&store, "create_project", &json!({ "name": "Website" })));
+        let lanes = ok(call(&store, "lanes", &json!({ "project_id": project["id"] })));
+        let todo = lanes[1]["id"].as_str().unwrap();
+        let a = ok(call(&store, "create_task", &json!({ "lane_id": todo, "title": "A", "at_top": false })));
+        let b = ok(call(&store, "create_task", &json!({ "lane_id": todo, "title": "B", "at_top": false })));
+
+        let blocks = json!({ "source_item": a["id"], "kind": "blocks", "target_item": b["id"], "target_ref": null });
+        let link = ok(call(&store, "create_item_link", &blocks));
+        assert_eq!(call(&store, "create_item_link", &blocks)["error"]["kind"], "invalid_input");
+        assert_eq!(ok(call(&store, "item_links", &json!({ "task_id": b["id"] }))).as_array().unwrap().len(), 1);
+        assert_eq!(ok(call(&store, "blocked_task_ids", &json!({ "project_id": null }))), json!([b["id"]]));
+        assert!(ok(call(&store, "delete_item_link", &json!({ "id": link["id"] }))).is_null());
+        assert_eq!(ok(call(&store, "item_links", &json!({ "task_id": null }))), json!([]));
+
+        let connect = json!({ "task_id": a["id"], "connector": "github", "outside_id": "o/r#24", "url": "https://x" });
+        let outside = ok(call(&store, "connect_task", &connect));
+        assert_eq!((&outside["connector"], &outside["outside_id"]), (&json!("github"), &json!("o/r#24")));
+        let taken = json!({ "task_id": b["id"], "connector": "github", "outside_id": "o/r#24" });
+        assert_eq!(call(&store, "connect_task", &taken)["error"]["kind"], "invalid_input");
+        let found = ok(call(&store, "outside_link", &json!({ "connector": "github", "outside_id": "o/r#24" })));
+        assert_eq!(found["task_id"], a["id"]);
+        let state = json!({ "task_id": a["id"], "connector": "github", "agreed": "{\"title\":\"A\"}" });
+        assert_eq!(ok(call(&store, "set_outside_state", &state))["agreed"], "{\"title\":\"A\"}");
+        let all = ok(call(&store, "outside_links", &json!({ "task_id": null, "connector": "github" })));
+        assert_eq!(all.as_array().unwrap().len(), 1);
+        let gone = json!({ "task_id": a["id"], "connector": "github" });
+        assert!(ok(call(&store, "disconnect_task", &gone)).is_null());
+        assert!(ok(call(&store, "outside_link", &json!({ "connector": "github", "outside_id": "o/r#24" }))).is_null());
+
+        let saved = json!({ "connector": "github", "set": { "position": "12", "cursor": "\"abc\"" } });
+        assert_eq!(ok(call(&store, "set_connector_state", &saved))["position"], "12");
+        let state = ok(call(&store, "connector_state", &json!({ "connector": "GitHub" })));
+        assert_eq!(state, json!({ "position": "12", "cursor": "\"abc\"" }));
+        let cleared = json!({ "connector": "github", "clear": true });
+        assert_eq!(ok(call(&store, "set_connector_state", &cleared)), json!({}));
     }
 
     #[test]

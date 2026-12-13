@@ -73,6 +73,13 @@ struct AppCommands: Commands {
             }
             .keyboardShortcut("e", modifiers: [.command, .shift])
             .disabled(model == nil)
+            Divider()
+            Button("Run All Connectors") { model?.runAllConnectors() }
+                .keyboardShortcut("r", modifiers: [.command, .option])
+                .disabled(model?.runsConnectors != true || model?.connectors.isEmpty != false)
+            Button("Show Connectors") { model?.showConnectors() }
+                .keyboardShortcut("k", modifiers: [.command, .shift])
+                .disabled(model == nil)
         }
 
         CommandGroup(replacing: .sidebar) {
@@ -124,6 +131,21 @@ struct AppCommands: Commands {
             Button(model?.isSidebarVisible == false ? "Show Sidebar" : "Hide Sidebar") { model?.toggleSidebar() }
                 .keyboardShortcut("s", modifiers: .command)
                 .disabled(model == nil)
+            Menu("Swimlanes") {
+                ForEach(SwimlaneGroup.allCases) { group in
+                    let selected = model?.defaults.choice(SettingKey.swimlanes, default: SwimlaneGroup.none) == group
+                    Button {
+                        model?.defaults.set(group.rawValue, forKey: SettingKey.swimlanes)
+                    } label: {
+                        if selected {
+                            Label(group.title, systemImage: "checkmark")
+                        } else {
+                            Text(group.title)
+                        }
+                    }
+                }
+            }
+            .disabled(model == nil)
             Divider()
         }
 

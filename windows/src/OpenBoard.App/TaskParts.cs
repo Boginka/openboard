@@ -10,10 +10,12 @@ namespace OpenBoard.App;
 
 public static class Parts
 {
-    public static FrameworkElement ProjectIcon(Project? project, double size = 16, bool dotWhenEmpty = false, Brush? foreground = null)
+    public static FrameworkElement ProjectIcon(Project? project, double size = 16, bool dotWhenEmpty = false, Brush? foreground = null) =>
+        ProjectIconGlyph(project?.Icon ?? "", project?.Color ?? "gray", size, dotWhenEmpty, foreground);
+
+    public static FrameworkElement ProjectIconGlyph(string icon, string colorToken = "gray", double size = 16, bool dotWhenEmpty = false, Brush? foreground = null)
     {
-        var icon = project?.Icon ?? "";
-        if (icon.Length == 0 && dotWhenEmpty) return Ui.Dot(Ui.Token(project?.Color ?? "gray"), size * 0.5).Center();
+        if (icon.Length == 0 && dotWhenEmpty) return Ui.Dot(Ui.Token(colorToken), size * 0.5).Center();
         if (ProjectIcons.IsEmoji(icon))
         {
             return new TextBlock
@@ -24,6 +26,29 @@ public static class Parts
                 VerticalAlignment = VerticalAlignment.Center,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 LineHeight = size,
+            };
+        }
+        if (ProjectIcons.VectorPath(icon) is { } svgPath)
+        {
+            var path = new Microsoft.UI.Xaml.Shapes.Path
+            {
+                Data = (Geometry)Microsoft.UI.Xaml.Markup.XamlBindingHelper.ConvertValue(typeof(Geometry), svgPath),
+                Stroke = foreground ?? Ui.TextPrimary,
+                StrokeThickness = 1.9,
+                StrokeStartLineCap = PenLineCap.Round,
+                StrokeEndLineCap = PenLineCap.Round,
+                StrokeLineJoin = PenLineJoin.Round,
+                Fill = Ui.Transparent,
+            };
+            var canvas = new Canvas { Width = 24, Height = 24 };
+            canvas.Children.Add(path);
+            return new Viewbox
+            {
+                Width = size,
+                Height = size,
+                Child = canvas,
+                VerticalAlignment = VerticalAlignment.Center,
+                HorizontalAlignment = HorizontalAlignment.Center,
             };
         }
         return Ui.Icon(ProjectIcons.Glyph(icon), size, foreground ?? Ui.TextPrimary).Center();
@@ -83,18 +108,20 @@ public static class Parts
         return bars.Tip(priority.Title());
     }
 
-    public static Border Chip(UIElement? leading, string text, Brush? foreground = null, string? tip = null)
+    public static Border Chip(UIElement? leading, string text, Brush? foreground = null, string? tip = null, double maxTextWidth = 152)
     {
+        var label = Ui.Text(text, 11.5, null, foreground ?? Ui.TextSecondary);
+        label.MaxWidth = maxTextWidth;
         var chip = new Border
         {
-            BorderBrush = Ui.SurfaceStroke,
+            BorderBrush = Ui.Divider,
             BorderThickness = new Thickness(1),
             CornerRadius = new CornerRadius(4),
-            Padding = new Thickness(6, 1, 6, 2),
-            Child = Ui.Row(4, leading, Ui.Text(text, 12, null, foreground ?? Ui.TextSecondary)),
+            Padding = new Thickness(5, 1, 5, 2),
+            Child = Ui.Row(4, leading, label),
             VerticalAlignment = VerticalAlignment.Center,
         };
-        if (tip is not null) chip.Tip(tip);
+        chip.Tip(tip ?? text);
         return chip;
     }
 
