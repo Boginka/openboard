@@ -486,6 +486,66 @@ public sealed class AppModel : INotifyPropertyChanged
         Reloaded?.Invoke();
     }
 
+    private void InsertLocally(TaskItem task, bool atTop)
+    {
+        var byLane = tasksByLane.ToDictionary(pair => pair.Key, pair => pair.Value.ToList());
+        if (!byLane.TryGetValue(task.LaneId, out var laneList))
+        {
+            laneList = new List<TaskItem>();
+            byLane[task.LaneId] = laneList;
+        }
+        if (atTop) laneList.Insert(0, task);
+        else laneList.Add(task);
+        ApplyLocalLanes(byLane);
+    }
+
+    private bool MoveLocally(TaskItem moved, int index, bool refreshBlocked)
+    {
+        var byLane = tasksByLane.ToDictionary(pair => pair.Key, pair => pair.Value.ToList());
+        var found = false;
+        foreach (var laneList in byLane.Values)
+        {
+            var removed = laneList.RemoveAll(item => item.Id == moved.Id);
+            if (removed > 0) found = true;
+        }
+        if (!found) return false;
+        if (!byLane.TryGetValue(moved.LaneId, out var target))
+        {
+            target = new List<TaskItem>();
+            byLane[moved.LaneId] = target;
+        }
+        target.Insert(Math.Clamp(index, 0, target.Count), moved);
+        if (refreshBlocked)
+        {
+            blockedTaskIds = (Attempt(() => Store.BlockedTaskIds(destination.ProjectId)) ?? new List<string>()).ToHashSet();
+        }
+        ApplyLocalLanes(byLane);
+        return true;
+    }
+
+    private void ApplyLocalLanes(Dictionary<string, List<TaskItem>> byLane)
+    {
+        var flattened = new List<TaskItem>(Tasks.Count + 1);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var lane in Lanes)
+        {
+            if (byLane.TryGetValue(lane.Id, out var laneList))
+            {
+                flattened.AddRange(laneList);
+                seen.Add(lane.Id);
+            }
+        }
+        foreach (var (laneId, laneList) in byLane)
+        {
+            if (!seen.Contains(laneId)) flattened.AddRange(laneList);
+        }
+        Tasks = flattened;
+        tasksByLane = byLane;
+        Changed(nameof(Tasks));
+        Changed(nameof(SelectedTask));
+        Reloaded?.Invoke();
+    }
+
 
     private bool isSearching;
     public bool IsSearching
@@ -923,8 +983,10 @@ public sealed class AppModel : INotifyPropertyChanged
     {
         var ids = task.LabelIds.ToHashSet();
         if (!ids.Remove(label.Id)) ids.Add(label.Id);
-        Attempt(() => Store.SetTaskLabels(task.Id, ids));
-        ReloadTasks();
+        if (Attempt(() => Store.SetTaskLabels(task.Id, ids)) is not { } updated) return;
+        var index = Tasks.ToList().FindIndex(item => item.Id == updated.Id);
+        if (index >= 0) ReplaceLocally(updated, index);
+        else ReloadTasks();
     }
 
     public void MoveTaskToLabel(TaskItem task, string? fromLabelId, string? toLabelId)
@@ -940,8 +1002,10 @@ public sealed class AppModel : INotifyPropertyChanged
             ids.Add(toLabelId);
         }
         if (ids.SetEquals(task.LabelIds)) return;
-        Attempt(() => Store.SetTaskLabels(task.Id, ids));
-        ReloadTasks();
+        if (Attempt(() => Store.SetTaskLabels(task.Id, ids)) is not { } updated) return;
+        var index = Tasks.ToList().FindIndex(item => item.Id == updated.Id);
+        if (index >= 0) ReplaceLocally(updated, index);
+        else ReloadTasks();
     }
 
 
@@ -1068,16 +1132,24 @@ public sealed class AppModel : INotifyPropertyChanged
 
     public bool AddTask(string title, Lane lane)
     {
-        if (Attempt(() => Store.CreateTask(lane.Id, title, NewTasksGoOnTop)) is not { } task) return false;
-        if (ModuleFilter is { } module) Attempt(() => Store.UpdateTask(task with { ModuleId = module }));
-        ReloadTasks();
+        var atTop = NewTasksGoOnTop;
+        if (Attempt(() => Store.CreateTask(lane.Id, title, atTop)) is not { } task) return false;
+        if (ModuleFilter is { } module)
+        {
+            if (Attempt(() => Store.UpdateTask(task with { ModuleId = module })) is { } updated) task = updated;
+        }
+        if (lane.ProjectId == SelectedProject?.Id) InsertLocally(task, atTop);
+        else ReloadTasks();
         return true;
     }
 
     public void MoveTask(string taskId, Lane lane, int index)
     {
-        Attempt(() => Store.MoveTask(taskId, lane.Id, Math.Max(index, 0)));
-        ReloadTasks();
+        var targetIndex = Math.Max(index, 0);
+        var previousStatus = Tasks.FirstOrDefault(item => item.Id == taskId)?.Status;
+        if (Attempt(() => Store.MoveTask(taskId, lane.Id, targetIndex)) is not { } moved) return;
+        var doneChanged = previousStatus == TaskStatus.Done || moved.Status == TaskStatus.Done;
+        if (lane.ProjectId != SelectedProject?.Id || !MoveLocally(moved, targetIndex, doneChanged)) ReloadTasks();
     }
 
     public bool CanMoveTask(TaskItem task, int offset)
@@ -1097,8 +1169,10 @@ public sealed class AppModel : INotifyPropertyChanged
 
     public void SetTaskStatus(TaskStatus status, TaskItem task)
     {
-        Attempt(() => Store.SetTaskStatus(task.Id, status));
-        ReloadTasks();
+        var previousStatus = task.Status;
+        if (Attempt(() => Store.SetTaskStatus(task.Id, status)) is not { } moved) return;
+        var doneChanged = previousStatus == TaskStatus.Done || moved.Status == TaskStatus.Done;
+        if (task.ProjectId != SelectedProject?.Id || !MoveLocally(moved, int.MaxValue, doneChanged)) ReloadTasks();
     }
 
     public void SetPriority(Priority priority, TaskItem task) => Save(task with { Priority = priority });
