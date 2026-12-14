@@ -3,7 +3,7 @@ import OpenBoardCore
 import SwiftUI
 
 /// Settings › Connectors: every installed connector as a row that folds open to its settings, how it
-/// runs, Test Connection, its actions, Run Now, the log, Reset, and Remove. Add Connector… shows what a
+/// runs, Validate, its actions, Run Now, the log, Reset, and Remove. Add Connector… shows what a
 /// connector asks for before adding it.
 struct ConnectorsSettings: View {
     let model: AppModel?
@@ -217,7 +217,7 @@ private struct ConnectorRow: View {
     private var buttons: some View {
         HStack {
             if connector.check {
-                Button(isTesting ? "Testing…" : "Test Connection") {
+                Button(isTesting ? "Validating…" : "Validate") {
                     Task {
                         isTesting = true
                         answer = await model.testConnector(connector)
@@ -259,7 +259,7 @@ private struct ConnectorRow: View {
         }
     }
 
-    /// An error for a field: from Test Connection, or from the last run.
+    /// An error for a field: from Validate, or from the last run.
     private func error(for key: String) -> String? {
         if let answer, !answer.ok, answer.setting == key { return answer.message }
         if let run = connector.lastRun, run.setting == key, !run.error.isEmpty { return run.error }

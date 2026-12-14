@@ -17,7 +17,7 @@ use super::{Connectors, Installed, Mode, missing};
 use crate::error::CoreError;
 use crate::store::ProjectStore;
 
-/// How long Test Connection and a menu's options may take.
+/// How long Validate and a menu's options may take.
 const QUESTION_LIMIT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
@@ -130,7 +130,7 @@ pub struct ConnectorProposal {
     pub permissions: Vec<ConnectorPermission>,
 }
 
-/// What Test Connection or an action answered.
+/// What Validate or an action answered.
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct ConnectorAnswer {
     pub ok: bool,
@@ -496,7 +496,7 @@ impl ConnectorHub {
         }
     }
 
-    /// Test Connection. Blocks for up to a minute: call it off the main thread.
+    /// Validate. Blocks for up to a minute: call it off the main thread.
     pub fn check(&self, id: String) -> Result<ConnectorAnswer, CoreError> {
         let outcome = self.ask(&id, &Call::Check)?;
         let answer = outcome.answer.unwrap_or(Value::Null);

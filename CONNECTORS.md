@@ -18,7 +18,7 @@ openboard connector run inbox
 
 `samples/connector/s3/` is a bigger one: it syncs boards between devices through any
 S3-compatible bucket (Cloudflare R2, Backblaze B2, MinIO, AWS S3), encrypted on the device. It shows
-secrets, Test Connection, the change feed with a saved place, and `apply`.
+secrets, Validate, the change feed with a saved place, and `apply`.
 
 Contract version: **1**.
 
@@ -64,7 +64,7 @@ inbox/
 | `mode` | yes | When it runs; below. |
 | `every` | with `schedule` | How often at most: a duration (`30s`, `5m`, `1h`, `1d`; at least `1m`) or a cron line in local time (`0 9 * * 1-5`, `@daily`). People can pick a slower pace or their own cron line, never one that runs more often. |
 | `permissions` | yes | What it may do; below. |
-| `check` | no | `true` if it answers `check` (Test Connection). |
+| `check` | no | `true` if it answers `check` (Validate). |
 | `on_remove` | no | `true` if it answers `remove`, to tidy up outside OpenBoard before it's removed or reset. |
 | `settings`, `project_settings` | no | Fields people fill in; below. |
 | `actions` | no | Buttons: `{"id": "import", "label": "Import File…", "input": "file"}`; `input` is `file`, `folder`, or left out. |
@@ -134,7 +134,7 @@ The program gets one argument:
 | Call | When | Answer on stdout |
 |---|---|---|
 | `run` | by its mode, or Run Now | status lines |
-| `check` | Test Connection | `{"ok": true, "message": "Signed in as …"}` |
+| `check` | Validate | `{"ok": true, "message": "Signed in as …"}` |
 | `options <name>` | to fill a `options_from` menu | `{"options": [{"value": "…", "label": "…"}]}` |
 | `action <id> [path]` | an action's button, with the chosen file or folder | status lines |
 | `remove` | before it's removed or reset, with `on_remove` and its required settings | status lines |

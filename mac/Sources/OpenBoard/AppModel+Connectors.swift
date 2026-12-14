@@ -3,7 +3,7 @@ import OpenBoardCore
 import SwiftUI
 
 /// Connectors: adding and removing them, their settings, and running them. The rules live in the
-/// core (`ConnectorHub`); questions that can take a while (Test Connection, a menu's options, an
+/// core (`ConnectorHub`); questions that can take a while (Validate, a menu's options, an
 /// action) run off the main thread.
 extension AppModel {
     /// Connectors that need a look: a failed run or a missing setting.
@@ -109,7 +109,7 @@ extension AppModel {
         (try? connectorHub.log(id: connector.id)) ?? ""
     }
 
-    /// Test Connection, off the main thread.
+    /// Validate, off the main thread.
     func testConnector(_ connector: ConnectorInfo) async -> ConnectorAnswer {
         let hub = connectorHub, id = connector.id
         let result = await Task.detached { Result { try hub.check(id: id) } }.value

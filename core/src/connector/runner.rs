@@ -101,7 +101,7 @@ impl Connectors {
         let manifest = &installed.manifest;
         match call {
             Call::Check if !manifest.check => {
-                return Err(CoreError::invalid(format!("{} has no Test Connection.", manifest.name)));
+                return Err(CoreError::invalid(format!("{} has nothing to validate.", manifest.name)));
             }
             Call::Remove if !manifest.on_remove => {
                 return Err(CoreError::invalid(format!("{} has nothing to tidy up when removed.", manifest.name)));

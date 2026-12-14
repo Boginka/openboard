@@ -6,7 +6,7 @@ Everything is encrypted with your passphrase before it leaves the device, so the
 only ciphertext and object names.
 
 It's a sample for people writing connectors: one Python file with no packages (Python 3.9 or
-newer). It uses secrets, Test Connection, the change feed with a saved place, `apply`, device ids,
+newer). It uses secrets, Validate, the change feed with a saved place, `apply`, device ids,
 and encryption on the device.
 
 ## What it does
@@ -17,7 +17,7 @@ Every minute, on each device:
    as one encrypted object, then saves its place in the feed.
 2. **Receives** what the other devices sent since last time, oldest first, and applies it
    (`openboard apply`). For each field the newest edit wins; the other edits are kept in History.
-3. Updates its entry in `devices/`, so Test Connection can name the other devices.
+3. Updates its entry in `devices/`, so Validate can name the other devices.
 
 The first time a device syncs, it also sends its whole board once (its **base**). A device that
 joins later starts from the bases, then the changes. The base carries the oldest possible clock, so
@@ -74,7 +74,7 @@ Typed after `echo`, they stay in your shell history. To keep them out of it, run
 The passphrase can't be recovered. Without it, the bucket's contents can't be read; to start over,
 empty the folder in the bucket and set a new passphrase on every device.
 
-Test Connection reads what every other device sent, so a passphrase that differs shows there, and
+Validate reads what every other device sent, so a passphrase that differs shows there, and
 it names other folders in the bucket where devices sync: a device set up with another folder syncs
 on its own. To set the connector up from scratch, use Reset… in its ⋯ menu (Settings › Connectors)
 or `openboard connector reset s3 --yes`: its settings, keys, passphrase, and what it saved on this

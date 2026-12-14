@@ -12,7 +12,7 @@ line you write into a text file becomes a work item.
   its title. A file's items are added in one batch, so either all of them are added or none are.
   Then the file is emptied.
 - The connector's row shows "Added 3 items" or "Nothing new".
-- Test Connection checks that the file exists.
+- Validate checks that the file exists.
 - It asks only for `read` and `write-tasks`. Its edits show in History as `inbox`.
 
 ## Try it
