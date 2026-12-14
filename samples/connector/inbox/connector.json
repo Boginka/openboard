@@ -1,7 +1,7 @@
 {
   "id": "inbox",
   "name": "Inbox File",
-  "version": "1.1.0",
+  "version": "0.1.0",
   "author": "OpenBoard",
   "homepage": "https://github.com/igorsyrbu/openboard/blob/main/CONNECTORS.md",
   "run": { "macos": "bin/inbox", "linux": "bin/inbox", "windows": "bin/inbox.cmd" },

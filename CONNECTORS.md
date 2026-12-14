@@ -36,7 +36,7 @@ inbox/
 {
   "id": "inbox",
   "name": "Inbox File",
-  "version": "1.0.0",
+  "version": "0.1.0",
   "author": "…",
   "homepage": "https://…",
   "run": { "macos": "bin/inbox", "linux": "bin/inbox", "windows": "bin/inbox.exe" },
