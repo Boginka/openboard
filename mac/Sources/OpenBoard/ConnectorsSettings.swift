@@ -3,7 +3,7 @@ import OpenBoardCore
 import SwiftUI
 
 /// Settings › Connectors: every installed connector as a row that folds open to its settings, how it
-/// runs, Test Connection, its actions, Run Now, the log, and Remove. Add Connector… shows what a
+/// runs, Test Connection, its actions, Run Now, the log, Reset, and Remove. Add Connector… shows what a
 /// connector asks for before adding it.
 struct ConnectorsSettings: View {
     let model: AppModel?
@@ -108,6 +108,7 @@ private struct ConnectorRow: View {
     @ViewState private var isTesting = false
     @ViewState private var isShowingLog = false
     @ViewState private var isConfirmingRemove = false
+    @ViewState private var isConfirmingReset = false
     @ViewState private var actionRunning: String?
 
     var body: some View {
@@ -148,6 +149,14 @@ private struct ConnectorRow: View {
             Button("Remove", role: .destructive) { model.removeConnector(connector) }
         } message: {
             Text("Its settings and saved secrets on this Mac are deleted. Work items it made stay.")
+        }
+        .confirmationDialog("Reset \(connector.name)?", isPresented: $isConfirmingReset) {
+            Button("Reset", role: .destructive) {
+                answer = nil
+                model.resetConnector(connector)
+            }
+        } message: {
+            Text("Its settings, saved secrets, and what it keeps on this Mac (such as how far it has synced) are deleted, and it's turned off, as when it was just added. Work items stay.")
         }
     }
 
@@ -234,6 +243,7 @@ private struct ConnectorRow: View {
                     Button("Open Homepage") { NSWorkspace.shared.open(url) }
                 }
                 Divider()
+                Button("Reset…", role: .destructive) { isConfirmingReset = true }
                 Button("Remove…", role: .destructive) { isConfirmingRemove = true }
             } label: {
                 Image(systemName: "ellipsis")

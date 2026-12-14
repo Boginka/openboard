@@ -13,7 +13,7 @@ use super::{Connectors, FieldKind, Installed, Mode, missing};
 use crate::ProjectStore;
 use crate::error::CoreError;
 
-pub const USAGE: &str = "openboard connector list | show ID | add FOLDER [--yes] | remove ID --yes
+pub const USAGE: &str = "openboard connector list | show ID | add FOLDER [--yes] | remove ID --yes | reset ID --yes
   | set ID KEY [VALUE] [--project P] [--secret] [--unset] | enable ID [--project P] | disable ID [--project P]
   | every ID DURATION|CRON|default | run ID [--check | --options NAME | --action ID [--input PATH]] [--timeout 60]
   | log ID [--bytes N] | serve";
@@ -120,7 +120,22 @@ pub fn run(store: &Arc<ProjectStore>, store_path: &str, args: &[String]) -> Resu
                 )));
             }
             connectors.remove(id)?;
+            store.set_connector_state(id.to_string(), HashMap::new(), Vec::new(), true)?;
             Ok(json!({ "removed": id }))
+        }
+        "reset" => {
+            words.only(&["yes"])?;
+            let id = words.word(1, "connector")?;
+            let installed = connectors.get(id)?;
+            if !words.flag("yes") {
+                return Err(CoreError::invalid(format!(
+                    "Resetting {} deletes its settings, saved secrets, and what it keeps on this device (its place in the change feed), and turns it off. Run `openboard connector reset {id} --yes` to confirm.",
+                    installed.manifest.name
+                )));
+            }
+            connectors.reset(id)?;
+            store.set_connector_state(id.to_string(), HashMap::new(), Vec::new(), true)?;
+            Ok(details(&connectors.get(id)?, store))
         }
         "set" => {
             words.only(&["project", "secret", "unset"])?;
@@ -237,7 +252,7 @@ fn serve(store: &Arc<ProjectStore>, store_path: &str, connectors: Connectors) ->
     use super::scheduler::{Event, Scheduler, Timing};
     let print = |value: Value| println!("{value}");
     let scheduler = Scheduler::start(
-        connectors.root().to_path_buf(),
+        connectors.clone(),
         Arc::clone(store),
         store_path.to_string(),
         helper_path(),

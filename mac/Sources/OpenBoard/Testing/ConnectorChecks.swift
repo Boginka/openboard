@@ -99,6 +99,16 @@ extension SnapshotRunner {
             }
             model.selectedTaskID = nil
         }
+
+        // Reset…: back to just added. Settings, secrets, schedule, and what it kept in the store go.
+        _ = model.attempt { try model.store.setConnectorState(connector: "s3", set: ["base_sent": "true"], unset: [], clear: false) }
+        model.resetConnector(s3)
+        let reset = model.connector(withID: "s3")
+        let kept = (try? model.store.connectorState(connector: "s3")) ?? ["?": "?"]
+        log("CONNECTORS reset: off \(reset?.enabled == false), missing \(reset?.missing.count ?? -1), every '\(reset?.every ?? "-")', kept \(kept.count)")
+        if reset?.enabled != false || reset?.missing.isEmpty != false || reset?.every == "0 9 * * 1-5" || !kept.isEmpty {
+            fail("CONNECTORS reset left something behind")
+        }
     }
 
     private static func fail(_ line: String) {

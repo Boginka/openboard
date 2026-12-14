@@ -101,6 +101,8 @@ openboard connector every ID 10m|"0 9 * * 1-5"|default
                                                     times of a cron line (local time)
 openboard connector run ID [--check | --options NAME | --action ID [--input PATH]]
 openboard connector log ID | remove ID --yes
+openboard connector reset ID --yes                  back to just added: settings, secrets, schedule,
+                                                    and what it keeps (`connector-state`) go; it's off
 openboard connector serve                           run turned-on connectors by their mode until stopped
                                                     (when the app isn't open; one of the two at a time)
 openboard mcp                                       run as an MCP server on stdin and stdout

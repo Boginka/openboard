@@ -275,7 +275,7 @@ impl ConnectorHub {
         }
         let live = Arc::clone(&self.live);
         let started = Scheduler::start(
-            self.connectors.root().to_path_buf(),
+            self.connectors.clone(),
             Arc::clone(&self.store),
             self.store_path.clone(),
             helper_path(),
@@ -367,6 +367,19 @@ impl ConnectorHub {
             scheduler.stop_run(&id);
         }
         self.connectors.remove(&id)?;
+        self.store.set_connector_state(id, HashMap::new(), Vec::new(), true)?;
+        self.changed();
+        Ok(())
+    }
+
+    /// Puts the connector back as just added: settings, secrets, schedule, last run, and what it
+    /// kept in the store (its place in the change feed and its values) go, and it's off.
+    pub fn reset(&self, id: String) -> Result<(), CoreError> {
+        if let Some(scheduler) = lock(&self.scheduler).as_ref() {
+            scheduler.stop_run(&id);
+        }
+        self.connectors.reset(&id)?;
+        self.store.set_connector_state(id, HashMap::new(), Vec::new(), true)?;
         self.changed();
         Ok(())
     }
@@ -665,8 +678,27 @@ mod tests {
 
         hub.set_value("echo".into(), "token".into(), None, None).unwrap();
         assert_eq!(hub.get("echo".into()).unwrap().attention, "Needs Token.");
+        hub.set_value("echo".into(), "token".into(), Some("\"again\"".into()), None).unwrap();
+
+        // Reset: back to just added, and what it kept in the store goes too.
+        let keep = |hub: &ConnectorHub| {
+            let set = HashMap::from([("position".to_string(), "3".to_string()), ("sent".into(), "true".into())]);
+            hub.store.set_connector_state("echo".into(), set, Vec::new(), false).unwrap();
+        };
+        keep(&hub);
+        hub.reset("echo".into()).unwrap();
+        let reset = hub.get("echo".into()).unwrap();
+        assert!(!reset.enabled && reset.last_run.is_none() && reset.projects.is_empty());
+        assert!(!reset.values[0].secret_saved && reset.values[1].value_json.is_none());
+        assert_eq!((reset.attention.as_str(), reset.missing.len()), ("", 1), "off, and needs its token again");
+        assert!(!reset.permissions[0].is_new, "what was agreed to stays");
+        assert!(hub.store.connector_state("echo".into()).unwrap().is_empty());
+        assert!(hub.log("echo".into()).unwrap().contains("--- exit 0 ---"), "the log stays");
+
+        keep(&hub);
         hub.remove("echo".into()).unwrap();
         assert!(hub.list().unwrap().is_empty());
+        assert!(hub.store.connector_state("echo".into()).unwrap().is_empty(), "a new install starts afresh");
         std::fs::remove_dir_all(dir).unwrap();
         std::fs::remove_dir_all(source.parent().unwrap()).unwrap();
     }

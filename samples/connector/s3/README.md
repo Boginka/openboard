@@ -22,6 +22,12 @@ Every minute, on each device:
 The first time a device syncs, it also sends its whole board once (its **base**). A device that
 joins later starts from the bases, then the changes. The base carries the oldest possible clock, so
 any real edit wins over it, and work items from before your board kept a change feed come along too.
+A device sends its base again whenever the folder doesn't have it (emptied, or a new folder), and
+reads another device's base again when that one sent it again.
+
+What a device saved about syncing (its place in the feed, what it read) counts only for the
+endpoint, bucket, folder, and passphrase it saved it for. Change any of them and it starts over
+there on its next run, so moving every device to a new folder or passphrase needs nothing more.
 
 What the bucket holds, under the folder setting (`openboard/` by default). Each device writes only
 its own objects, so nothing needs a lock:
@@ -68,6 +74,12 @@ Typed after `echo`, they stay in your shell history. To keep them out of it, run
 The passphrase can't be recovered. Without it, the bucket's contents can't be read; to start over,
 empty the folder in the bucket and set a new passphrase on every device.
 
+Test Connection reads what every other device sent, so a passphrase that differs shows there, and
+it names other folders in the bucket where devices sync: a device set up with another folder syncs
+on its own. To set the connector up from scratch, use Reset… in its ⋯ menu (Settings › Connectors)
+or `openboard connector reset s3 --yes`: its settings, keys, passphrase, and what it saved on this
+device go.
+
 ## Good to know
 
 - **Encryption.** The standard library has no AEAD cipher, so the sample uses HMAC-SHA256 twice:
@@ -82,13 +94,17 @@ empty the folder in the bucket and set a new passphrase on every device.
   few KB a day), but a later version could write fresh bases and drop the changes they cover.
 - **Lost a device?** Its objects stay and do no harm. Delete `base/<device>.jsonl.enc`,
   `changes/<device>/`, and `devices/<device>.json` to forget it.
+- **Something it can't read** (an object written with another passphrase, or damaged) is skipped
+  and named in the run's error, and the rest still syncs. A device whose base isn't in the folder
+  is waited for ("Waiting for … to send its board"); its next run sends it.
 - **Logs.** `openboard connector log s3` shows what each run sent and received, and any change
   another device sent that this one refused (with the reason).
 
 ## Test
 
-`test.py` runs three devices against a small S3 server of its own, which checks every request's
-signature. It also checks the signing against AWS's published examples. No bucket or network is
+`test.py` runs six devices against a small S3 server of its own, which checks every request's
+signature. Besides syncing, it covers a device set up with the wrong folder and then moved, a lost
+base, an emptied folder, an object written with another passphrase, and Reset. It also checks the signing against AWS's published examples. No bucket or network is
 needed:
 
 ```bash

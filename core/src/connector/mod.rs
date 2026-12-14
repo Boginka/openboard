@@ -95,6 +95,7 @@ pub struct Proposal {
     pub new_permissions: Vec<Permission>,
 }
 
+#[derive(Clone)]
 pub struct Connectors {
     root: PathBuf,
     secrets: Secrets,
@@ -226,11 +227,26 @@ impl Connectors {
         self.get(&id)
     }
 
-    /// Removes a connector, what the person chose for it, and its secrets.
+    /// Removes a connector, what the person chose for it, and its secrets. What it keeps in the
+    /// store (`connector_state`) is the caller's to clear: this side has no store.
     pub fn remove(&self, id: &str) -> Result<(), CoreError> {
         let installed = self.get(id)?;
         self.secrets.delete_many(id, &all_accounts(&installed.saved))?;
         std::fs::remove_dir_all(&installed.folder)?;
+        Ok(())
+    }
+
+    /// Puts a connector back as it was just after it was added: its settings, secrets, schedule,
+    /// per-project choices, and last run go, and it's off. The permissions agreed to, its files,
+    /// and its log stay. As with `remove`, the caller clears its `connector_state`.
+    pub fn reset(&self, id: &str) -> Result<(), CoreError> {
+        let installed = self.get(id)?;
+        self.secrets.delete_many(id, &all_accounts(&installed.saved))?;
+        self.save(id, &Saved { granted: installed.saved.granted, ..Saved::default() })?;
+        let status = installed.folder.join(OURS).join("status.json");
+        if status.exists() {
+            std::fs::remove_file(status)?;
+        }
         Ok(())
     }
 

@@ -31,6 +31,12 @@ extension AppModel {
         reloadConnectors()
     }
 
+    /// Back to just added: settings, secrets, and what it keeps on this Mac go, and it's off.
+    func resetConnector(_ connector: ConnectorInfo) {
+        attempt { try connectorHub.reset(id: connector.id) }
+        reloadConnectors()
+    }
+
     /// Saves a setting at once, like the rest of Settings. `json` nil clears it. Returns whether it
     /// was taken; a refusal (a number out of range, a pattern) comes back as the message.
     @discardableResult
