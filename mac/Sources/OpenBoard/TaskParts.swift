@@ -227,7 +227,7 @@ struct TaskMenu: View {
     }
 }
 
-/// A one-line field that adds tasks to `lane` on Return and closes on Escape or when emptied and left.
+/// A wrapping field that adds tasks to `lane` on Return and closes on Escape or when emptied and left.
 struct NewTaskField: View {
     let model: AppModel
     let lane: Lane
@@ -236,9 +236,10 @@ struct NewTaskField: View {
     @FocusState private var isFocused: Bool
 
     var body: some View {
-        TextField("Task title", text: $title)
+        TextField("Task title", text: $title, axis: .vertical)
             .textFieldStyle(.plain)
             .font(.system(size: 13, weight: .medium))
+            .lineLimit(1...)
             .focused($isFocused)
             .onSubmit {
                 if model.addTask(titled: title, in: lane) { title = "" }
@@ -246,7 +247,11 @@ struct NewTaskField: View {
             }
             .onExitCommand { close() }
             .onChange(of: isFocused) { if !isFocused && title.isEmpty { close() } }
-            .onAppear { isFocused = true }
+            .task {
+                // The multiline editor needs to mount before it can take focus.
+                try? await Task.sleep(for: .milliseconds(40))
+                if !Task.isCancelled { isFocused = true }
+            }
             .padding(cardStyle ? 12 : 0)
             .background {
                 if cardStyle {
