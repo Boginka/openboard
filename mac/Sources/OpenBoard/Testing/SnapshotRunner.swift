@@ -83,7 +83,9 @@ enum SnapshotRunner {
             model.dragging = nil
             model.selectedTaskID = nil
             await checkDrops(model: model, window: window, output: output)
-            await checkVerticalDrag(model: model, window: window, output: output)
+            if model.defaults.choice(SettingKey.swimlanes, default: SwimlaneGroup.none) == .none {
+                await checkVerticalDrag(model: model, window: window, output: output)
+            }
             NSApp.terminate(nil)
             return
         }

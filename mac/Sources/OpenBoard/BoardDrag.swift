@@ -260,7 +260,7 @@ final class BoardDrag: NSObject {
             }
             cancelDropRecovery()
             let others = otherCards(inTargetKey: targetKey, lane: lane,
-                                    excluding: dragging.sourceTargetKey == targetKey ? task.id : nil,
+                                    excluding: (target.swimlaneKey == nil || dragging.sourceTargetKey == targetKey) ? task.id : nil,
                                     model: model)
             let all = model.tasks(in: lane).filter { $0.id != task.id }
             let index: Int
