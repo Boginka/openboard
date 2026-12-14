@@ -169,27 +169,28 @@ foreach ($theme in @('light', 'dark')) {
 
     Step 'shift-click lane add opens full work item sheet' {
         # Plain click still opens inline entry with repeat entry and Escape close.
-        Click 'lane-new-task-Review'
-        Wait 'new-task-field-Review'
-        Set-UiValue 'new-task-field-Review' 'Inline repeat task'
+        # Use In Progress (1 card, visible even on 1024x768 CI displays) and lane headers at the top.
+        Click 'lane-new-task-In Progress'
+        Wait 'new-task-field-In Progress'
+        Set-UiValue 'new-task-field-In Progress' 'Inline repeat task'
         Keys 'enter'
         Start-Sleep -Milliseconds 500
-        Wait 'new-task-field-Review'
+        Wait 'new-task-field-In Progress'
         Keys 'esc'
-        Gone 'new-task-field-Review'
-        $inlineCreated = @(@(Agent tasks WEB --status Review) | Where-Object { $_.title -eq 'Inline repeat task' })
-        if ($inlineCreated.Count -ne 1) { throw 'inline repeat task was not created in Review' }
+        Gone 'new-task-field-In Progress'
+        $inlineCreated = @(@(Agent tasks WEB --status 'In Progress') | Where-Object { $_.title -eq 'Inline repeat task' })
+        if ($inlineCreated.Count -ne 1) { throw 'inline repeat task was not created in In Progress' }
 
-        # Accessible name and tooltip on header/footer add buttons.
-        $headerName = Ui get-property 'lane-add-Review' --property Name
-        if ($headerName -notmatch 'Add a task to Review') { throw "unexpected header name: $headerName" }
+        # Accessible name on header add button retains the lane name.
+        $headerName = Ui get-property 'lane-add-In Progress' --property Name
+        if ($headerName -notmatch 'Add a task to In Progress') { throw "unexpected header name: $headerName" }
 
         # Left Shift-click on footer opens TaskSheet in target lane; Cancel writes nothing.
         $beforeCancel = @(Agent tasks WEB --all).Count
-        ShiftClick 'lane-new-task-Review' -HoverFirst
+        ShiftClick 'lane-new-task-In Progress' -HoverFirst
         Wait 'task-sheet'
         $statusVal = Ui get-property 'sheet-status' --property Name
-        if ($statusVal -notmatch 'Review') { throw "expected Review in sheet-status, got: $statusVal" }
+        if ($statusVal -notmatch 'In Progress') { throw "expected In Progress in sheet-status, got: $statusVal" }
         $focused = Ui get-focused
         if ($focused -notmatch 'sheet-title|sheettitle') { throw "expected sheet-title focused, got: $focused" }
         Keys 'esc'
@@ -200,30 +201,30 @@ foreach ($theme in @('light', 'dark')) {
         Invoke-Ui 'filter-module'
         Invoke-Ui 'Launch' --type RadioButton
         Keys 'esc'
-        ShiftClick 'lane-add-In Progress' -RightShift
+        ShiftClick 'lane-add-To Do' -RightShift
         Wait 'task-sheet'
         $statusVal = Ui get-property 'sheet-status' --property Name
-        if ($statusVal -notmatch 'In Progress') { throw "expected In Progress in sheet-status, got: $statusVal" }
+        if ($statusVal -notmatch 'To Do') { throw "expected To Do in sheet-status, got: $statusVal" }
         $moduleVal = Ui get-property 'sheet-module' --property Name
         if ($moduleVal -notmatch 'Launch') { throw "expected Launch in sheet-module, got: $moduleVal" }
         Set-UiValue 'sheet-title' 'Shift-clicked detail task'
         Shot 'shift-click-task-sheet' -Screen
         Keys 'ctrl+enter'
         Gone 'task-sheet'
-        $detailCreated = @(@(Agent tasks WEB --status 'In Progress') | Where-Object { $_.title -eq 'Shift-clicked detail task' })
-        if ($detailCreated.Count -ne 1) { throw "expected 1 created task in In Progress, found $($detailCreated.Count)" }
+        $detailCreated = @(@(Agent tasks WEB --status 'To Do') | Where-Object { $_.title -eq 'Shift-clicked detail task' })
+        if ($detailCreated.Count -ne 1) { throw "expected 1 created task in To Do, found $($detailCreated.Count)" }
         if ($detailCreated[0].module -ne 'Launch') { throw "expected Launch module, got '$($detailCreated[0].module)'" }
         Invoke-Ui 'scope-clear'
 
         # Non-empty inline draft is preserved when Shift-clicking another lane's add button.
-        Click 'lane-new-task-To Do'
-        Wait 'new-task-field-To Do'
-        Set-UiValue 'new-task-field-To Do' 'Preserved inline draft'
-        ShiftClick 'lane-add-Review' -HoverFirst
+        Click 'lane-new-task-In Progress'
+        Wait 'new-task-field-In Progress'
+        Set-UiValue 'new-task-field-In Progress' 'Preserved inline draft'
+        ShiftClick 'lane-add-To Do' -HoverFirst
         Wait 'task-sheet'
         Keys 'esc'
         Gone 'task-sheet'
-        $preserved = @(@(Agent tasks WEB --status 'To Do') | Where-Object { $_.title -eq 'Preserved inline draft' })
+        $preserved = @(@(Agent tasks WEB --status 'In Progress') | Where-Object { $_.title -eq 'Preserved inline draft' })
         if ($preserved.Count -ne 1) { throw 'non-empty inline draft was not preserved' }
 
         # Explicit lane menu action works for Backlog and accessibility.
@@ -240,10 +241,10 @@ foreach ($theme in @('light', 'dark')) {
         Invoke-Ui 'Swimlanes' --type MenuItem
         Invoke-Ui 'Label' --type MenuItem
         Start-Sleep -Milliseconds 400
-        ShiftClick 'lane-add-Review' -HoverFirst
+        ShiftClick 'lane-add-In Progress' -HoverFirst
         Wait 'task-sheet'
         $statusVal = Ui get-property 'sheet-status' --property Name
-        if ($statusVal -notmatch 'Review') { throw "expected Review in swimlane sheet-status, got: $statusVal" }
+        if ($statusVal -notmatch 'In Progress') { throw "expected In Progress in swimlane sheet-status, got: $statusVal" }
         Keys 'esc'
         Gone 'task-sheet'
         Invoke-Ui 'display-menu'
