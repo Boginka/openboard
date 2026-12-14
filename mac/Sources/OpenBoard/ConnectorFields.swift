@@ -164,7 +164,10 @@ enum ConnectorInput {
     static let width: CGFloat = 300
 }
 
-/// Text that saves on Return or when the field loses focus, not on every keystroke.
+/// Text that saves on Return or when the field loses focus, not on every keystroke. What was typed
+/// is also saved when the field goes away (its row folds, the pane changes) and when its window
+/// closes or the app is left: closing Settings with the caret still in the field reports no lost
+/// focus, and the typed value used to be dropped.
 private struct TextSettingField: View {
     let label: String
     let prompt: String
@@ -183,6 +186,9 @@ private struct TextSettingField: View {
             .focused($isFocused)
             .onSubmit(commit)
             .onChange(of: isFocused) { if !isFocused { commit() } }
+            .onDisappear(perform: commit)
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { _ in commit() }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in commit() }
     }
 
     private func commit() {
