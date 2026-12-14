@@ -103,6 +103,12 @@ public sealed class AppModel : INotifyPropertyChanged
     public IReadOnlyList<Module> Modules { get; private set; } = Array.Empty<Module>();
     public IReadOnlyList<TaskItem> Tasks { get; private set; } = Array.Empty<TaskItem>();
     private Dictionary<string, List<TaskItem>> tasksByLane = new();
+    private Dictionary<string, List<TaskItem>> tasksByProject = new();
+    private Dictionary<string, Project> projectsById = new(StringComparer.Ordinal);
+    private Dictionary<string, TaskLabel> labelsById = new(StringComparer.Ordinal);
+    private Dictionary<string, Module> modulesById = new(StringComparer.Ordinal);
+    private Dictionary<string, IReadOnlyList<TaskLabel>> cachedLabelsByProject = new(StringComparer.Ordinal);
+    private Dictionary<string, IReadOnlyList<Module>> cachedModulesByProject = new(StringComparer.Ordinal);
     private Dictionary<string, List<Pin>> pinsByProject = new();
     private HashSet<string> blockedTaskIds = new();
     private string? lastSpaceId;
@@ -114,17 +120,22 @@ public sealed class AppModel : INotifyPropertyChanged
         StorePath = storePath;
         Settings = settings;
         Projects = Attempt(() => store.Projects(false)) ?? new List<Project>();
+        IndexProjects();
         var last = settings.String(SettingKey.LastProjectId);
         lastSpaceId = last.Length > 0 ? last : null;
         if (settings.Choice(SettingKey.LaunchPage, LaunchPage.LastProject) == LaunchPage.LastProject
-            && lastSpaceId is { } id && Projects.Any(project => project.Id == id))
+            && lastSpaceId is { } id && projectsById.ContainsKey(id))
         {
             destination = Destination.Project(id);
         }
-        Reload();
+        ReloadPins();
         BindBoardProject();
+        ReloadTasks();
         seenDataVersion = Attempt(() => store.DataVersion());
     }
+
+    private void IndexProjects() =>
+        projectsById = Projects.ToDictionary(project => project.Id, StringComparer.Ordinal);
 
     private void BindBoardProject() => Settings.UseBoardProject(SpaceId);
 
@@ -208,14 +219,14 @@ public sealed class AppModel : INotifyPropertyChanged
         }
     }
 
-    public Project? SelectedProject => destination.ProjectId is { } id ? Projects.FirstOrDefault(project => project.Id == id) : null;
+    public Project? SelectedProject => destination.ProjectId is { } id && projectsById.TryGetValue(id, out var project) ? project : null;
 
     public string? SpaceId
     {
         get
         {
             if (destination.ProjectId is { } id) return id;
-            if (lastSpaceId is { } last && Projects.Any(project => project.Id == last)) return last;
+            if (lastSpaceId is { } last && projectsById.ContainsKey(last)) return last;
             return Projects.FirstOrDefault()?.Id;
         }
     }
@@ -241,32 +252,62 @@ public sealed class AppModel : INotifyPropertyChanged
             return completed >= cutoff;
         }).ToList();
 
-    public Project? ProjectOf(TaskItem task) => Projects.FirstOrDefault(project => project.Id == task.ProjectId);
+    public Project? ProjectOf(TaskItem task) => projectsById.TryGetValue(task.ProjectId, out var project) ? project : null;
 
-    public Project? ProjectWithId(string id) => id == DraftId ? ProjectDraft : Projects.FirstOrDefault(project => project.Id == id);
+    public Project? ProjectWithId(string id) => id == DraftId ? ProjectDraft : projectsById.TryGetValue(id, out var project) ? project : null;
 
     public string Identifier(TaskItem task) => $"{ProjectOf(task)?.Key ?? ""}-{task.Number}";
 
     public IReadOnlyList<Lane> LanesFor(string projectId) =>
         projectId == SelectedProject?.Id ? Lanes : Attempt(() => Store.Lanes(projectId)) ?? new List<Lane>();
 
-    public IReadOnlyList<TaskLabel> LabelsFor(string projectId) =>
-        projectId == SelectedProject?.Id ? Labels : Attempt(() => Store.Labels(projectId)) ?? new List<TaskLabel>();
+    public IReadOnlyList<TaskLabel> LabelsFor(string projectId)
+    {
+        if (projectId == SelectedProject?.Id) return Labels;
+        if (cachedLabelsByProject.TryGetValue(projectId, out var cached)) return cached;
+        var loaded = (IReadOnlyList<TaskLabel>)(Attempt(() => Store.Labels(projectId)) ?? new List<TaskLabel>());
+        cachedLabelsByProject[projectId] = loaded;
+        return loaded;
+    }
 
-    public IReadOnlyList<TaskItem> TasksFor(string projectId) =>
-        projectId == SelectedProject?.Id ? Tasks : Attempt(() => Store.Tasks(projectId)) ?? new List<TaskItem>();
+    public IReadOnlyList<TaskItem> TasksFor(string projectId)
+    {
+        if (projectId == SelectedProject?.Id) return Tasks;
+        if (destination.IsHome) return tasksByProject.TryGetValue(projectId, out var homeTasks) ? homeTasks : Array.Empty<TaskItem>();
+        return Attempt(() => Store.Tasks(projectId)) ?? new List<TaskItem>();
+    }
 
-    public IReadOnlyList<Module> ModulesFor(string projectId) =>
-        projectId == SelectedProject?.Id ? Modules : Attempt(() => Store.Modules(projectId)) ?? new List<Module>();
+    public IReadOnlyList<Module> ModulesFor(string projectId)
+    {
+        if (projectId == SelectedProject?.Id) return Modules;
+        if (cachedModulesByProject.TryGetValue(projectId, out var cached)) return cached;
+        var loaded = (IReadOnlyList<Module>)(Attempt(() => Store.Modules(projectId)) ?? new List<Module>());
+        cachedModulesByProject[projectId] = loaded;
+        return loaded;
+    }
 
     public List<TaskLabel> LabelsOf(TaskItem task)
     {
+        if (task.LabelIds.Count == 0) return new List<TaskLabel>(0);
+        if (task.ProjectId == SelectedProject?.Id)
+        {
+            var found = new List<TaskLabel>(task.LabelIds.Count);
+            foreach (var id in task.LabelIds)
+            {
+                if (labelsById.TryGetValue(id, out var label)) found.Add(label);
+            }
+            return found;
+        }
         var available = LabelsFor(task.ProjectId);
         return task.LabelIds.Select(id => available.FirstOrDefault(label => label.Id == id)).OfType<TaskLabel>().ToList();
     }
 
-    public Module? ModuleOf(TaskItem task) =>
-        task.ModuleId is { } id ? ModulesFor(task.ProjectId).FirstOrDefault(module => module.Id == id) : null;
+    public Module? ModuleOf(TaskItem task)
+    {
+        if (task.ModuleId is not { } id) return null;
+        if (task.ProjectId == SelectedProject?.Id) return modulesById.TryGetValue(id, out var module) ? module : null;
+        return ModulesFor(task.ProjectId).FirstOrDefault(module => module.Id == id);
+    }
 
     public List<TaskItem> TasksWithLabel(TaskLabel label) => Tasks.Where(task => task.LabelIds.Contains(label.Id)).ToList();
 
@@ -370,9 +411,12 @@ public sealed class AppModel : INotifyPropertyChanged
     public void Reload()
     {
         Projects = Attempt(() => Store.Projects(false)) ?? new List<Project>();
+        IndexProjects();
+        cachedLabelsByProject.Clear();
+        cachedModulesByProject.Clear();
         Changed(nameof(Projects));
         ReloadPins();
-        if (destination.ProjectId is { } id && Projects.All(project => project.Id != id))
+        if (destination.ProjectId is { } id && !projectsById.ContainsKey(id))
         {
             Destination = Destination.Home;
         }
@@ -382,22 +426,36 @@ public sealed class AppModel : INotifyPropertyChanged
 
     public void ReloadTasks()
     {
+        cachedLabelsByProject.Clear();
+        cachedModulesByProject.Clear();
         if (destination.ProjectId is { } id)
         {
             Lanes = Attempt(() => Store.Lanes(id)) ?? new List<Lane>();
             Labels = Attempt(() => Store.Labels(id)) ?? new List<TaskLabel>();
             Modules = Attempt(() => Store.Modules(id)) ?? new List<Module>();
             Tasks = Attempt(() => Store.Tasks(id)) ?? new List<TaskItem>();
+            tasksByProject = new();
         }
         else
         {
             Lanes = Array.Empty<Lane>();
             Labels = Array.Empty<TaskLabel>();
             Modules = Array.Empty<Module>();
-            Tasks = Projects.SelectMany(project => Attempt(() => Store.Tasks(project.Id)) ?? new List<TaskItem>()).ToList();
+            var byProject = new Dictionary<string, List<TaskItem>>(Projects.Count, StringComparer.Ordinal);
+            var all = new List<TaskItem>();
+            foreach (var project in Projects)
+            {
+                var list = Attempt(() => Store.Tasks(project.Id)) ?? new List<TaskItem>();
+                byProject[project.Id] = list;
+                all.AddRange(list);
+            }
+            tasksByProject = byProject;
+            Tasks = all;
         }
-        LabelFilter = LabelFilter.Where(id => Labels.Any(label => label.Id == id)).ToHashSet();
-        if (ModuleFilter is { } module && Modules.All(item => item.Id != module)) ModuleFilter = null;
+        labelsById = Labels.ToDictionary(label => label.Id, StringComparer.Ordinal);
+        modulesById = Modules.ToDictionary(module => module.Id, StringComparer.Ordinal);
+        LabelFilter = LabelFilter.Where(labelId => labelsById.ContainsKey(labelId)).ToHashSet();
+        if (ModuleFilter is { } module && !modulesById.ContainsKey(module)) ModuleFilter = null;
         tasksByLane = Tasks.GroupBy(task => task.LaneId).ToDictionary(group => group.Key, group => group.ToList());
         blockedTaskIds = (Attempt(() => Store.BlockedTaskIds(destination.ProjectId)) ?? new List<string>()).ToHashSet();
         if (selectedTaskId is { } selected && Tasks.All(task => task.Id != selected)) SelectedTaskId = null;
@@ -827,6 +885,7 @@ public sealed class AppModel : INotifyPropertyChanged
         if (index < 0) return;
         updated[index] = project;
         Projects = updated;
+        IndexProjects();
         Changed(nameof(PreviewTheme));
     }
 
@@ -840,6 +899,7 @@ public sealed class AppModel : INotifyPropertyChanged
     {
         if (Attempt(() => Store.MoveProject(projectId, Math.Max(0, index))) is not { } moved) return;
         Projects = moved;
+        IndexProjects();
         Changed(nameof(Projects));
         Reloaded?.Invoke();
     }

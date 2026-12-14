@@ -96,7 +96,7 @@ public sealed class HomeView
 
     private FrameworkElement ProjectTile(Project project)
     {
-        var tasks = Model.Tasks.Where(task => task.ProjectId == project.Id).ToList();
+        var tasks = Model.TasksFor(project.Id);
         var progress = Parts.Progress(tasks);
         var content = Ui.Column(10,
             Ui.Columns("auto,*,auto",
