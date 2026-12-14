@@ -147,6 +147,12 @@ enum SnapshotRunner {
                     try? await Task.sleep(for: .milliseconds(600))
                     capture(settings, to: output.appending(path: "settings-\(tab.rawValue)-\(mode).png"))
                 }
+                // The Inbox row folded open: its own file (typed or chosen), project, and lane.
+                if model.connector(withID: "inbox") != nil {
+                    model.revealedSetting = SettingEntry.connectorID("inbox", "file")
+                    try? await Task.sleep(for: .milliseconds(900))
+                    capture(settings, to: output.appending(path: "settings-connector-inbox-\(mode).png"))
+                }
             }
             await checkSettingsWindowSearch(model: model, settings: settings, output: output)
         } else {

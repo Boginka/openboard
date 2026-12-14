@@ -146,18 +146,23 @@ private struct ConnectorRow: View {
             ConnectorLogSheet(name: connector.name, text: model.connectorLog(connector))
         }
         .confirmationDialog("Remove \(connector.name)?", isPresented: $isConfirmingRemove) {
-            Button("Remove", role: .destructive) { model.removeConnector(connector) }
+            Button("Remove", role: .destructive) { Task { await model.removeConnector(connector) } }
         } message: {
-            Text("Its settings and saved secrets on this Mac are deleted. Work items it made stay.")
+            Text("Its settings and saved secrets on this Mac are deleted. Work items it made stay." + tidyNote)
         }
         .confirmationDialog("Reset \(connector.name)?", isPresented: $isConfirmingReset) {
             Button("Reset", role: .destructive) {
                 answer = nil
-                model.resetConnector(connector)
+                Task { await model.resetConnector(connector) }
             }
         } message: {
-            Text("Its settings, saved secrets, and what it keeps on this Mac (such as how far it has synced) are deleted, and it's turned off, as when it was just added. Work items stay.")
+            Text("Its settings, saved secrets, and what it keeps on this Mac (such as how far it has synced) are deleted, and it's turned off, as when it was just added. Work items stay." + tidyNote)
         }
+    }
+
+    /// For a connector that tidies up outside OpenBoard first, like S3 Sync leaving the bucket's list.
+    private var tidyNote: String {
+        connector.onRemove && connector.missing.isEmpty ? " It tidies up outside OpenBoard first, which can take a few seconds." : ""
     }
 
     private var header: some View {

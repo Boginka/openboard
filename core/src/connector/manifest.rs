@@ -32,6 +32,10 @@ pub struct Manifest {
     pub permissions: Vec<Permission>,
     #[serde(default)]
     pub check: bool,
+    /// Runs `<program> remove` before the connector is removed or reset, to tidy up outside
+    /// OpenBoard (S3 Sync takes this device out of the bucket's list).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub on_remove: bool,
     #[serde(default)]
     pub settings: Vec<Field>,
     #[serde(default)]

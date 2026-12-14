@@ -119,9 +119,14 @@ pub fn run(store: &Arc<ProjectStore>, store_path: &str, args: &[String]) -> Resu
                     installed.manifest.name
                 )));
             }
+            let untidy = connectors.tidy_up(id, &setting(store, store_path)?);
             connectors.remove(id)?;
             store.set_connector_state(id.to_string(), HashMap::new(), Vec::new(), true)?;
-            Ok(json!({ "removed": id }))
+            let mut answer = json!({ "removed": id });
+            if !untidy.is_empty() {
+                answer["tidy_up_error"] = json!(untidy);
+            }
+            Ok(answer)
         }
         "reset" => {
             words.only(&["yes"])?;
@@ -133,9 +138,14 @@ pub fn run(store: &Arc<ProjectStore>, store_path: &str, args: &[String]) -> Resu
                     installed.manifest.name
                 )));
             }
+            let untidy = connectors.tidy_up(id, &setting(store, store_path)?);
             connectors.reset(id)?;
             store.set_connector_state(id.to_string(), HashMap::new(), Vec::new(), true)?;
-            Ok(details(&connectors.get(id)?, store))
+            let mut answer = details(&connectors.get(id)?, store);
+            if !untidy.is_empty() {
+                answer["tidy_up_error"] = json!(untidy);
+            }
+            Ok(answer)
         }
         "set" => {
             words.only(&["project", "secret", "unset"])?;
@@ -343,6 +353,7 @@ fn details(installed: &Installed, store: &ProjectStore) -> Value {
     value["permissions"] =
         json!(installed.saved.granted.iter().map(|permission| permission.as_str()).collect::<Vec<_>>());
     value["check"] = json!(installed.manifest.check);
+    value["on_remove"] = json!(installed.manifest.on_remove);
     value["settings"] =
         json!(fields(&installed.manifest.settings, &installed.saved.settings, &installed.saved.secrets));
     value["projects"] = json!(projects);

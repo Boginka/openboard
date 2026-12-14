@@ -115,6 +115,13 @@ class FakeS3(http.server.BaseHTTPRequestHandler):
         FakeS3.objects[(bucket, key)] = body
         self.reply(200)
 
+    def do_DELETE(self):
+        if not self.authorized(b""):
+            return
+        bucket, key, _ = self.target()
+        FakeS3.objects.pop((bucket, key), None)
+        self.reply(204)
+
     def do_GET(self):
         if not self.authorized(b""):
             return
@@ -323,13 +330,25 @@ def main():
         check(f.json("show", e_task)["title"] == "Past the bad object", "and what comes after it still syncs")
         check("error" not in f.run(), "it's skipped for good, not read again every run")
 
+        # Removed or reset, a device leaves the folder's list; what it sent stays for the others.
+        f_entry = ("boards", "two/devices/{}.json".format(f.device()))
+        check(f_entry in FakeS3.objects, "F is listed before it leaves")
+
         # Reset: settings, secrets, and what it kept on the device go; it's off.
         check(f.ob("connector", "reset", "s3", ok=False).returncode == 1, "reset asks for --yes")
         shown = f.json("connector", "reset", "s3", "--yes")
+        check(f_entry not in FakeS3.objects and ("boards", "two/base/{}.jsonl.enc".format(f.device())) in FakeS3.objects,
+              "reset takes the device out of the list and leaves what it sent")
+        message = e.run("--check")["answer"]["message"]
+        check("no other devices yet" in message, "the others stop naming it: " + message)
         check(not shown["enabled"] and len(shown["missing"]) == 5,
               "reset clears the settings and secrets: {}".format(shown["missing"]))
         state = f.json("connector-state", "s3")
         check(state["values"] == {} and not state.get("position"), "reset clears what it kept: {}".format(state))
+        # Remove: the same, then the connector is gone.
+        e_entry = ("boards", "two/devices/{}.json".format(e.device()))
+        removed = e.json("connector", "remove", "s3", "--yes")
+        check(e_entry not in FakeS3.objects and "tidy_up_error" not in removed, "remove takes the device out of the list")
         print("all passed ({} requests)".format(FakeS3.requests))
     finally:
         server.shutdown()

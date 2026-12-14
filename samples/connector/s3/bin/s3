@@ -3,7 +3,8 @@
 bucket (Cloudflare R2, Backblaze B2, MinIO, AWS S3, ...). No server of ours, no packages: only
 Python 3.9 or newer.
 
-Called as `s3 run` or `s3 check`, with its settings as JSON on stdin. See README.md beside
+Called as `s3 run`, `s3 check`, or `s3 remove` (before it's removed or reset), with its settings
+as JSON on stdin. See README.md beside
 this folder and CONNECTORS.md in the OpenBoard repository.
 
 What the bucket holds, under the folder setting (`openboard/`). Each device writes only its own
@@ -153,7 +154,7 @@ class Bucket:
             with urllib.request.urlopen(request, timeout=30) as answer:
                 return answer.read()
         except urllib.error.HTTPError as error:
-            if method == "GET" and error.code == 404 and key:
+            if method in ("GET", "DELETE") and error.code == 404 and key:
                 return None
             raise self.refusal(error)
         except urllib.error.URLError as error:
@@ -175,6 +176,9 @@ class Bucket:
 
     def put(self, key, body):
         self.request("PUT", key, body=body)
+
+    def delete(self, key):
+        self.request("DELETE", key)
 
     def list(self, prefix, delimiter=None):
         """The objects under `prefix` as (key, version) pairs, the version being the ETag (or the
@@ -506,6 +510,15 @@ def check(settings):
     say(ok=True, message=message)
 
 
+def leave(settings):
+    """Before this connector is removed or reset: takes this device out of the folder's list, so the
+    others stop naming it. What it sent stays, since the others built on it and a device that joins
+    later still needs it."""
+    sync = Sync(settings)
+    sync.bucket.delete(sync.prefix + "devices/{}.json".format(this_device()))
+    say(status="Left {}".format(sync.where()))
+
+
 def main():
     call = sys.argv[1] if len(sys.argv) > 1 else ""
     given = json.load(sys.stdin)
@@ -514,6 +527,8 @@ def main():
             run(given["settings"])
         elif call == "check":
             check(given["settings"])
+        elif call == "remove":
+            leave(given["settings"])
         else:
             log("s3 doesn't know '{}'".format(call))
             return 2

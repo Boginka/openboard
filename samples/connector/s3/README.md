@@ -92,6 +92,8 @@ device go.
   field the later one wins on every device. Work item numbers that clash are renumbered.
 - **The bucket only grows.** Old change objects are never deleted. A board's changes are small (a
   few KB a day), but a later version could write fresh bases and drop the changes they cover.
+- **Removing or resetting the connector** takes this device out of `devices/` first, so the others
+  stop naming it. What it sent stays: the others built on it, and a device that joins later needs it.
 - **Lost a device?** Its objects stay and do no harm. Delete `base/<device>.jsonl.enc`,
   `changes/<device>/`, and `devices/<device>.json` to forget it.
 - **Something it can't read** (an object written with another passphrase, or damaged) is skipped

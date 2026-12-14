@@ -26,14 +26,29 @@ extension AppModel {
         return attempt { try connectorHub.add(folder: folder.path) }
     }
 
-    func removeConnector(_ connector: ConnectorInfo) {
-        attempt { try connectorHub.remove(id: connector.id) }
-        reloadConnectors()
+    /// Off the main thread: a connector that tidies up outside OpenBoard first (`onRemove`) can take
+    /// up to 30 seconds. It's removed even when tidying up fails; that shows as the error.
+    func removeConnector(_ connector: ConnectorInfo) async {
+        let hub = connectorHub, id = connector.id
+        report(connector, done: "removed", await Task.detached { Result { try hub.remove(id: id) } }.value)
     }
 
-    /// Back to just added: settings, secrets, and what it keeps on this Mac go, and it's off.
-    func resetConnector(_ connector: ConnectorInfo) {
-        attempt { try connectorHub.reset(id: connector.id) }
+    /// Back to just added: settings, secrets, and what it keeps on this Mac go, and it's off. Off the
+    /// main thread, as `removeConnector`.
+    func resetConnector(_ connector: ConnectorInfo) async {
+        let hub = connectorHub, id = connector.id
+        report(connector, done: "reset", await Task.detached { Result { try hub.reset(id: id) } }.value)
+    }
+
+    private func report(_ connector: ConnectorInfo, done: String, _ result: Result<String, Error>) {
+        switch result {
+        case .success(let untidy) where !untidy.isEmpty:
+            errorMessage = "\(connector.name) was \(done), but it couldn't tidy up outside OpenBoard: \(untidy)"
+        case .success:
+            break
+        case .failure(let error):
+            errorMessage = error.userMessage
+        }
         reloadConnectors()
     }
 

@@ -24,12 +24,16 @@ extension SnapshotRunner {
 
         let file = URL(fileURLWithPath: NSTemporaryDirectory()).appending(path: "openboard-snap-inbox.txt")
         try? "".write(to: file, atomically: true, encoding: .utf8)
-        let refusedPath = model.setConnectorValue(inbox, key: "file", json: "\"\(file.path)\"", projectID: project.id)
-        let refusedLane = model.setConnectorValue(inbox, key: "lane", json: "\"nowhere\"", projectID: project.id)
-        model.setConnectorEnabled(inbox, true, projectID: project.id)
-        let chosen = model.connectorProject(inbox, projectID: project.id)
-        log("CONNECTORS inbox on for \(project.key): \(chosen?.enabled == true), file saved \(refusedPath == nil), unknown lane refused \(refusedLane != nil)")
-        if chosen?.enabled != true || refusedPath != nil { fail("CONNECTORS inbox project settings not saved") }
+        // Its settings are all its own, in Settings › Connectors; Project Settings doesn't list it.
+        let refusedRelative = model.setConnectorValue(inbox, key: "file", json: "\"inbox.txt\"")
+        let refusedPath = model.setConnectorValue(inbox, key: "file", json: "\"\(file.path)\"")
+        let refusedProject = model.setConnectorValue(inbox, key: "project", json: "\"\(project.key)\"")
+        model.setConnectorEnabled(inbox, true)
+        let on = model.connector(withID: "inbox")
+        log("CONNECTORS inbox on for \(project.key): \(on?.enabled == true), file saved \(refusedPath == nil), relative path refused \(refusedRelative != nil), project settings \(on?.projectSettings.count ?? -1)")
+        if on?.enabled != true || refusedPath != nil || refusedProject != nil || refusedRelative == nil || on?.projectSettings.isEmpty != true {
+            fail("CONNECTORS inbox settings not saved, or listed per project")
+        }
 
         // S3 can't be turned on while it lacks settings. Set up and on (aimed at a closed local port,
         // so a run never leaves the machine), then its passphrase removed: it needs a look.
@@ -102,7 +106,7 @@ extension SnapshotRunner {
 
         // Reset…: back to just added. Settings, secrets, schedule, and what it kept in the store go.
         _ = model.attempt { try model.store.setConnectorState(connector: "s3", set: ["base_sent": "true"], unset: [], clear: false) }
-        model.resetConnector(s3)
+        await model.resetConnector(s3)
         let reset = model.connector(withID: "s3")
         let kept = (try? model.store.connectorState(connector: "s3")) ?? ["?": "?"]
         log("CONNECTORS reset: off \(reset?.enabled == false), missing \(reset?.missing.count ?? -1), every '\(reset?.every ?? "-")', kept \(kept.count)")

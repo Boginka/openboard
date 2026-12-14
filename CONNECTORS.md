@@ -5,13 +5,13 @@ computer. It is a folder with a `connector.json` and a program, in any language.
 program; the program reads and changes the board through the `openboard` command, under the same
 rules and History as everything else.
 
-`samples/connector/inbox/` is a complete one in 70 lines of Python: each line of a text file becomes a
+`samples/connector/inbox/` is a complete one in 60 lines of Python: each line of a text file becomes a
 work item. Try it:
 
 ```bash
 openboard connector add samples/connector/inbox --yes
-openboard connector set inbox file ~/inbox.txt --project WEB
-openboard connector enable inbox --project WEB
+openboard connector set inbox file ~/inbox.txt
+openboard connector set inbox project WEB
 openboard connector enable inbox
 openboard connector run inbox
 ```
@@ -44,11 +44,12 @@ inbox/
   "every": "1m",
   "permissions": ["read", "write-tasks"],
   "check": true,
-  "settings": [],
-  "project_settings": [
+  "settings": [
     { "key": "file", "label": "Inbox file", "type": "file", "required": true },
-    { "key": "lane", "label": "New items go to", "type": "lane", "default": "todo" }
+    { "key": "project", "label": "Project", "type": "project", "required": true },
+    { "key": "lane", "label": "New items go to", "type": "text", "default": "todo" }
   ],
+  "project_settings": [],
   "actions": [],
   "contract": 1
 }
@@ -64,6 +65,7 @@ inbox/
 | `every` | with `schedule` | How often at most: a duration (`30s`, `5m`, `1h`, `1d`; at least `1m`) or a cron line in local time (`0 9 * * 1-5`, `@daily`). People can pick a slower pace or their own cron line, never one that runs more often. |
 | `permissions` | yes | What it may do; below. |
 | `check` | no | `true` if it answers `check` (Test Connection). |
+| `on_remove` | no | `true` if it answers `remove`, to tidy up outside OpenBoard before it's removed or reset. |
 | `settings`, `project_settings` | no | Fields people fill in; below. |
 | `actions` | no | Buttons: `{"id": "import", "label": "Import File…", "input": "file"}`; `input` is `file`, `folder`, or left out. |
 | `contract` | yes | `1`. A newer contract than OpenBoard knows is refused. |
@@ -135,8 +137,11 @@ The program gets one argument:
 | `check` | Test Connection | `{"ok": true, "message": "Signed in as …"}` |
 | `options <name>` | to fill a `options_from` menu | `{"options": [{"value": "…", "label": "…"}]}` |
 | `action <id> [path]` | an action's button, with the chosen file or folder | status lines |
+| `remove` | before it's removed or reset, with `on_remove` and its required settings | status lines |
 
-`check` and `options` get a minute.
+`check` and `options` get a minute, `remove` 30 seconds. `remove` is for tidying up outside
+OpenBoard (S3 Sync takes this device out of the bucket's list); if it fails, the connector is
+removed anyway and the error is shown.
 
 ### What it gets
 
@@ -203,3 +208,8 @@ ship. Links inside the folder, and a program outside it, are refused.
 
 `openboard connector serve` runs connectors by their mode on a computer without the app; only one
 of the two runs them at a time.
+
+`openboard connector reset ID --yes` (Reset… in Settings) puts a connector back as just added:
+its settings, secrets, schedule, last run, and `connector-state` go, and it's off.
+`openboard connector remove ID --yes` deletes it and all of that. Both run `remove` first when the
+manifest asks for it.

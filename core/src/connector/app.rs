@@ -93,6 +93,8 @@ pub struct ConnectorInfo {
     pub enabled: bool,
     pub permissions: Vec<ConnectorPermission>,
     pub check: bool,
+    /// It tidies up outside OpenBoard when removed or reset (`on_remove`).
+    pub on_remove: bool,
     pub settings: Vec<ConnectorField>,
     pub project_settings: Vec<ConnectorField>,
     pub values: Vec<ConnectorValue>,
@@ -212,6 +214,7 @@ impl ConnectorHub {
                 })
                 .collect(),
             check: manifest.check,
+            on_remove: manifest.on_remove,
             settings: manifest.settings.iter().map(field).collect(),
             project_settings: manifest.project_settings.iter().map(field).collect(),
             values: values(&manifest.settings, &saved.settings, &saved.secrets),
@@ -362,26 +365,32 @@ impl ConnectorHub {
         Ok(self.info(&installed))
     }
 
-    pub fn remove(&self, id: String) -> Result<(), CoreError> {
+    /// Removes it, after it tidied up outside OpenBoard if its manifest asks to (`on_remove`).
+    /// Answers what went wrong tidying up, empty when nothing did; the remove happens anyway.
+    /// Blocks while the connector tidies up, for up to 30 seconds.
+    pub fn remove(&self, id: String) -> Result<String, CoreError> {
         if let Some(scheduler) = lock(&self.scheduler).as_ref() {
             scheduler.stop_run(&id);
         }
+        let untidy = self.setting().map(|setting| self.connectors.tidy_up(&id, &setting)).unwrap_or_default();
         self.connectors.remove(&id)?;
         self.store.set_connector_state(id, HashMap::new(), Vec::new(), true)?;
         self.changed();
-        Ok(())
+        Ok(untidy)
     }
 
     /// Puts the connector back as just added: settings, secrets, schedule, last run, and what it
-    /// kept in the store (its place in the change feed and its values) go, and it's off.
-    pub fn reset(&self, id: String) -> Result<(), CoreError> {
+    /// kept in the store (its place in the change feed and its values) go, and it's off. It tidies
+    /// up first, and answers, as `remove` does.
+    pub fn reset(&self, id: String) -> Result<String, CoreError> {
         if let Some(scheduler) = lock(&self.scheduler).as_ref() {
             scheduler.stop_run(&id);
         }
+        let untidy = self.setting().map(|setting| self.connectors.tidy_up(&id, &setting)).unwrap_or_default();
         self.connectors.reset(&id)?;
         self.store.set_connector_state(id, HashMap::new(), Vec::new(), true)?;
         self.changed();
-        Ok(())
+        Ok(untidy)
     }
 
     /// Saves a setting (`value_json` none clears it); for a project when `project_id` is given.
@@ -615,7 +624,7 @@ mod tests {
     fn the_hub_lists_configures_and_runs_connectors_for_the_app() {
         let manifest = json!({
             "id": "echo", "name": "Echo", "version": "1.0.0", "run": { "macos": "bin/run", "linux": "bin/run" },
-            "mode": "manual", "permissions": ["read"], "check": true,
+            "mode": "manual", "permissions": ["read"], "check": true, "on_remove": true,
             "settings": [
                 { "key": "token", "label": "Token", "type": "secret", "required": true },
                 { "key": "repo", "label": "Repo", "type": "choice", "options_from": "repos", "default": "a/b" }
@@ -624,7 +633,7 @@ mod tests {
             "actions": [{ "id": "import", "label": "Import…", "input": "file" }],
             "contract": 1
         });
-        let script = "#!/bin/sh\ncat >/dev/null\ncase \"$1\" in\n  run) echo '{\"status\": \"Ran\"}' ;;\n  check) echo '{\"ok\": true, \"message\": \"Hello\"}' ;;\n  options) echo '{\"options\": [{\"value\": \"o/r\", \"label\": \"o/r (public)\"}, \"x/y\"]}' ;;\n  action) echo '{\"error\": \"Bad file\"}'; exit 1 ;;\nesac\n";
+        let script = "#!/bin/sh\ncat >/dev/null\ncase \"$1\" in\n  run) echo '{\"status\": \"Ran\"}' ;;\n  check) echo '{\"ok\": true, \"message\": \"Hello\"}' ;;\n  options) echo '{\"options\": [{\"value\": \"o/r\", \"label\": \"o/r (public)\"}, \"x/y\"]}' ;;\n  action) echo '{\"error\": \"Bad file\"}'; exit 1 ;;\n  remove) echo gone >> \"$OPENBOARD_STORE.tidied\"; echo '{\"error\": \"Bucket unreachable\"}'; exit 1 ;;\nesac\n";
         let (source, connectors) = fixture(manifest, script);
         let dir = tempfile_dir();
         let store_path = dir.join("store.sqlite").to_string_lossy().into_owned();
@@ -686,7 +695,10 @@ mod tests {
             hub.store.set_connector_state("echo".into(), set, Vec::new(), false).unwrap();
         };
         keep(&hub);
-        hub.reset("echo".into()).unwrap();
+        let tidied = dir.join("store.sqlite.tidied");
+        assert!(added.on_remove);
+        assert_eq!(hub.reset("echo".into()).unwrap(), "Bucket unreachable", "it tidied up first, and said how it went");
+        assert_eq!(std::fs::read_to_string(&tidied).unwrap(), "gone\n");
         let reset = hub.get("echo".into()).unwrap();
         assert!(!reset.enabled && reset.last_run.is_none() && reset.projects.is_empty());
         assert!(!reset.values[0].secret_saved && reset.values[1].value_json.is_none());
@@ -696,7 +708,12 @@ mod tests {
         assert!(hub.log("echo".into()).unwrap().contains("--- exit 0 ---"), "the log stays");
 
         keep(&hub);
-        hub.remove("echo".into()).unwrap();
+        assert_eq!(
+            hub.remove("echo".into()).unwrap(),
+            "",
+            "without its token it can't reach anything, so it isn't asked"
+        );
+        assert_eq!(std::fs::read_to_string(&tidied).unwrap(), "gone\n");
         assert!(hub.list().unwrap().is_empty());
         assert!(hub.store.connector_state("echo".into()).unwrap().is_empty(), "a new install starts afresh");
         std::fs::remove_dir_all(dir).unwrap();

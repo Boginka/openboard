@@ -22,8 +22,13 @@ const LOG_LIMIT: u64 = 256 * 1024;
 pub enum Call {
     Run,
     Check,
+    /// Before a remove or reset, for a manifest with `on_remove`.
+    Remove,
     Options(String),
-    Action { id: String, input: Option<PathBuf> },
+    Action {
+        id: String,
+        input: Option<PathBuf>,
+    },
 }
 
 impl Call {
@@ -31,6 +36,7 @@ impl Call {
         match self {
             Call::Run => vec!["run".into()],
             Call::Check => vec!["check".into()],
+            Call::Remove => vec!["remove".into()],
             Call::Options(name) => vec!["options".into(), name.clone()],
             Call::Action { id, input } => {
                 let mut words = vec!["action".into(), id.clone()];
@@ -65,6 +71,21 @@ pub struct Outcome {
 }
 
 impl Connectors {
+    /// Before a remove or reset: a connector whose manifest has `on_remove` runs `remove` with its
+    /// settings, for at most 30 seconds, to tidy up outside OpenBoard. Only when it has the
+    /// settings it needs, since it can't reach anything without them. What went wrong comes back
+    /// (empty when nothing did, or nothing ran); it never stops the remove.
+    pub fn tidy_up(&self, id: &str, setting: &Setting) -> String {
+        let Ok(installed) = self.get(id) else { return String::new() };
+        if !installed.manifest.on_remove || !missing(&installed).is_empty() {
+            return String::new();
+        }
+        match self.call(id, &Call::Remove, setting, Some(Duration::from_secs(30)), None, |_| {}) {
+            Ok(outcome) => outcome.error,
+            Err(error) => error.to_string(),
+        }
+    }
+
     /// Runs one call and waits for it, at most `limit`, or until `stop` turns true. `on_line` sees
     /// each status line as it comes (for a progress bar). A `run` or `action` is kept as the last run.
     pub fn call(
@@ -81,6 +102,9 @@ impl Connectors {
         match call {
             Call::Check if !manifest.check => {
                 return Err(CoreError::invalid(format!("{} has no Test Connection.", manifest.name)));
+            }
+            Call::Remove if !manifest.on_remove => {
+                return Err(CoreError::invalid(format!("{} has nothing to tidy up when removed.", manifest.name)));
             }
             Call::Options(name)
                 if !manifest
