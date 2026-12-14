@@ -314,4 +314,25 @@ public class ModelTests
             Day.Now = () => DateTime.Now;
         }
     }
+
+    [Fact]
+    public async Task BackgroundBackupWritesFileAndRespectsSchedule()
+    {
+        using var temp = new TempStore(seeded: true);
+        var settings = AppSettings.InMemory();
+        var now = new DateTime(2026, 2, 1, 10, 0, 0);
+        try
+        {
+            Day.Now = () => now;
+            string? error = null;
+            Assert.True(await Backups.RunIfDueAsync(temp.Path, settings, msg => error = msg));
+            Assert.Null(error);
+            Assert.Single(Directory.GetFiles(Backups.Folder(temp.Path), "*.json"));
+            Assert.False(await Backups.RunIfDueAsync(temp.Path, settings, msg => error = msg));
+        }
+        finally
+        {
+            Day.Now = () => DateTime.Now;
+        }
+    }
 }
