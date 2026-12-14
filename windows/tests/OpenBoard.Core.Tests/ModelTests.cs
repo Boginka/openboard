@@ -94,6 +94,72 @@ public class ModelTests
     }
 
     [Fact]
+    public void LaneTaskRoutingOpensInlineOrFullSheetWithContext()
+    {
+        using var temp = new TempStore(seeded: true);
+        var settings = AppSettings.InMemory();
+        var model = temp.Model(settings);
+        var web = model.Projects[0];
+        model.Destination = Destination.Project(web.Id);
+        var backlog = model.Lanes.First(lane => lane.Status == TaskStatus.Backlog);
+        var todo = model.Lanes.First(lane => lane.Status == TaskStatus.Todo);
+        var review = model.Lanes.First(lane => lane.Name == "Review");
+        var done = model.Lanes.First(lane => lane.Status == TaskStatus.Done);
+        var launch = model.Modules.First(module => module.Name == "Launch");
+
+        model.BeginTaskFromLane(todo, openDetails: false);
+        Assert.Equal(todo.Id, model.AddingTaskInLaneId);
+        Assert.Null(model.TaskDraft);
+
+        model.ModuleFilter = launch.Id;
+        model.PriorityFilter = new() { Priority.Urgent };
+        model.LabelFilter = new() { model.Labels[0].Id };
+        model.BeginTaskFromLane(review, openDetails: true);
+        Assert.Null(model.AddingTaskInLaneId);
+        var firstDraft = model.TaskDraft!;
+        Assert.Equal(web.Id, firstDraft.ProjectId);
+        Assert.Equal(review.Id, firstDraft.LaneId);
+        Assert.Equal(launch.Id, firstDraft.ModuleId);
+        Assert.Equal(Priority.None, firstDraft.Priority);
+        Assert.Empty(firstDraft.LabelIds);
+        Assert.Equal(TaskKind.Task, firstDraft.Kind);
+
+        model.BeginTaskFromLane(review, openDetails: true);
+        Assert.Same(firstDraft, model.TaskDraft);
+
+        var countBeforeCancel = model.Tasks.Count;
+        model.TaskDraft = null;
+        Assert.Equal(countBeforeCancel, model.Tasks.Count);
+
+        model.ModuleFilter = "missing-module-id";
+        model.BeginTaskFromLane(backlog, openDetails: true);
+        Assert.Equal(backlog.Id, model.TaskDraft!.LaneId);
+        Assert.Null(model.TaskDraft.ModuleId);
+
+        model.ModuleFilter = null;
+        model.BeginTaskFromLane(done, openDetails: true);
+        var doneDraft = model.TaskDraft!;
+        Assert.Equal(done.Id, doneDraft.LaneId);
+        Assert.Null(doneDraft.ModuleId);
+        doneDraft.Title = "Created at bottom";
+        Assert.True(model.Create(doneDraft));
+        Assert.Equal(countBeforeCancel + 1, model.Tasks.Count);
+        Assert.Equal("Created at bottom", model.TasksIn(done)[^1].Title);
+
+        settings.Set(SettingKey.NewTaskPosition, NewTaskPosition.Top);
+        model.TaskDraft = null;
+        model.BeginTaskFromLane(done, openDetails: true);
+        var topDraft = model.TaskDraft!;
+        topDraft.Title = "Created at top";
+        Assert.True(model.Create(topDraft));
+        Assert.Equal("Created at top", model.TasksIn(done)[0].Title);
+
+        var staleLane = todo with { Id = "deleted-lane-id" };
+        model.BeginNewTask(staleLane);
+        Assert.Equal(todo.Id, model.TaskDraft!.LaneId);
+    }
+
+    [Fact]
     public void NewTasksGoWhereTheSettingSays()
     {
         using var temp = new TempStore(seeded: true);

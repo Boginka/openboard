@@ -5,7 +5,10 @@ using Microsoft.UI.Input;
 using Microsoft.UI.Text;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation.Peers;
+using Microsoft.UI.Xaml.Automation.Provider;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using OpenBoard.Core;
@@ -60,6 +63,8 @@ public sealed class MainWindow : Window
         Content = new Border { Width = 6000, Height = 6000, Background = Ui.Transparent },
     };
     private bool resettingProjectScroll;
+    private Windows.Foundation.Point? lastPointerPosition;
+    private ButtonBase? pendingShiftButton;
     private string? menuSignature;
     private string? shortcutsSignature;
     private readonly ResizeGrip sidebarGrip = new();
@@ -235,6 +240,29 @@ public sealed class MainWindow : Window
                 e.Handled = true;
             }
         }), true);
+        projectScrollSurface.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler((_, e) =>
+        {
+            var point = e.GetCurrentPoint(Root);
+            lastPointerPosition = point.Position;
+            if (!point.Properties.IsLeftButtonPressed) return;
+            pendingShiftButton = HitButtonInPage(point.Position);
+        }), true);
+        projectScrollSurface.AddHandler(UIElement.PointerReleasedEvent, new PointerEventHandler((_, e) =>
+        {
+            var point = e.GetCurrentPoint(Root).Position;
+            lastPointerPosition = point;
+            var pressed = pendingShiftButton;
+            pendingShiftButton = null;
+            if (pressed is not null && ReferenceEquals(pressed, HitButtonInPage(point)) &&
+                FrameworkElementAutomationPeer.CreatePeerForElement(pressed)?.GetPattern(PatternInterface.Invoke) is IInvokeProvider invoke)
+            {
+                invoke.Invoke();
+                e.Handled = true;
+            }
+            UpdateProjectScrollSurface(ShiftIsDown());
+        }), true);
+        projectScrollSurface.PointerCaptureLost += (_, _) => pendingShiftButton = null;
+        projectScrollSurface.PointerCanceled += (_, _) => pendingShiftButton = null;
         projectScrollSurface.ViewChanged += (_, e) =>
         {
             if (!projectScrollSurface.IsHitTestVisible) return;
@@ -261,10 +289,16 @@ public sealed class MainWindow : Window
         SyncShortcuts();
         Root.AddHandler(UIElement.KeyDownEvent, new KeyEventHandler((_, _) => UpdateProjectScrollSurface(ShiftIsDown())), true);
         Root.AddHandler(UIElement.KeyUpEvent, new KeyEventHandler((_, _) => UpdateProjectScrollSurface(ShiftIsDown())), true);
+        Root.AddHandler(UIElement.PointerEnteredEvent, new PointerEventHandler((_, e) => TrackPointer(e.GetCurrentPoint(Root).Position)), true);
+        Root.AddHandler(UIElement.PointerMovedEvent, new PointerEventHandler((_, e) => TrackPointer(e.GetCurrentPoint(Root).Position)), true);
+        Root.AddHandler(UIElement.PointerExitedEvent, new PointerEventHandler((_, _) =>
+        {
+            lastPointerPosition = null;
+            if (projectScrollSurface.IsHitTestVisible) UpdateProjectScrollSurface(ShiftIsDown());
+        }), true);
         Root.AddHandler(UIElement.PointerWheelChangedEvent, new PointerEventHandler((_, e) =>
         {
-            if (!e.Handled && CanScrollProjects() && (e.KeyModifiers.HasFlag(VirtualKeyModifiers.Shift) ||
-                projectScrollSurface.IsHitTestVisible && ShiftIsDown()))
+            if (!e.Handled && CanScrollProjects() && (e.KeyModifiers.HasFlag(VirtualKeyModifiers.Shift) || ShiftIsDown()))
                 Sidebar.Pager.OnWheel(e, Root);
         }), true);
         Root.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler((_, e) =>
@@ -284,10 +318,26 @@ public sealed class MainWindow : Window
         }), true);
     }
 
-    private static bool ShiftIsDown() =>
+    internal static bool ShiftIsDown() =>
         InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift).HasFlag(CoreVirtualKeyStates.Down) ||
         InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.LeftShift).HasFlag(CoreVirtualKeyStates.Down) ||
         InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.RightShift).HasFlag(CoreVirtualKeyStates.Down);
+
+    private void TrackPointer(Windows.Foundation.Point position)
+    {
+        lastPointerPosition = position;
+        if (projectScrollSurface.IsHitTestVisible || ShiftIsDown()) UpdateProjectScrollSurface(ShiftIsDown());
+    }
+
+    private ButtonBase? HitButtonInPage(Windows.Foundation.Point position)
+    {
+        if (pageCard.XamlRoot is null) return null;
+        foreach (var element in VisualTreeHelper.FindElementsInHostCoordinates(position, pageCard))
+        {
+            if (element is ButtonBase button) return button;
+        }
+        return null;
+    }
 
     private bool CanScrollProjects() => Settings.Bool(SettingKey.SwipeBetweenProjects) &&
         Model.OpenPresentation is null && !Model.IsDragging && !presenter.IsOpen && !projectView.IsFilterOpen &&
@@ -295,7 +345,8 @@ public sealed class MainWindow : Window
 
     private void UpdateProjectScrollSurface(bool shifted)
     {
-        var active = shifted && CanScrollProjects();
+        var active = shifted && CanScrollProjects() &&
+            !(lastPointerPosition is { } position && HitButtonInPage(position) is not null);
         if (projectScrollSurface.IsHitTestVisible == active) return;
         projectScrollSurface.IsHitTestVisible = active;
         if (active)
@@ -304,6 +355,7 @@ public sealed class MainWindow : Window
         }
         else
         {
+            pendingShiftButton = null;
             Sidebar.Pager.EndShiftScroll();
             ResetProjectScroll();
         }
