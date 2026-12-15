@@ -88,10 +88,10 @@ public class MarkdownTests
 public class BasicsTests
 {
     [Fact]
-    public void UrgentBadgeTurnsGreenOnlyWhenDone()
+    public void UrgentBadgeTurnsGrayWhenDone()
     {
         Assert.Equal(Palette.Hex("red"), Priority.Urgent.UrgentBadgeHex(false));
-        Assert.Equal(Palette.Hex("green"), Priority.Urgent.UrgentBadgeHex(true));
+        Assert.Equal(Palette.Hex("gray"), Priority.Urgent.UrgentBadgeHex(true));
         Assert.Equal(Palette.Hex("red"), Priority.High.UrgentBadgeHex(true));
         Assert.Equal(Palette.Hex("red"), Priority.None.UrgentBadgeHex(true));
         Assert.Equal(Palette.Hex("red"), Priority.Urgent.Color());

@@ -152,9 +152,9 @@ public static class Names
         _ => 0,
     };
 
-    /// Board-card Urgent badge: green in a Done lane, otherwise the usual red.
-    public static string UrgentBadgeHex(this Priority priority, bool inDoneLane) =>
-        Palette.Hex(priority == Priority.Urgent && inDoneLane ? "green" : "red");
+    /// Urgent badge fill: gray when the task is done (fades with the title), otherwise red.
+    public static string UrgentBadgeHex(this Priority priority, bool done) =>
+        Palette.Hex(priority == Priority.Urgent && done ? "gray" : "red");
 
     public static string HistoryGlyph(string field) => field switch
     {
