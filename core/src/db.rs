@@ -35,6 +35,7 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
     add_outside_links,
     add_connector_state,
     ensure_task_agent,
+    ensure_module_archive_and_task_agent,
 ];
 
 pub(crate) const DEFAULT_LANES: [(&str, TaskStatus); 4] = [
@@ -47,7 +48,7 @@ pub(crate) const DEFAULT_LANES: [(&str, TaskStatus); 4] = [
 const PROJECT_COLUMNS: &str = "id, name, notes, archived, sort_order, created_at, key, icon, color, theme_colors, theme_mode, theme_intensity, theme_grain";
 const LABEL_COLUMNS: &str = "id, project_id, name, color, sort_order";
 const CYCLE_COLUMNS: &str = "id, project_id, name, start_date, end_date, sort_order";
-const MODULE_COLUMNS: &str = "id, project_id, name, description, sort_order";
+const MODULE_COLUMNS: &str = "id, project_id, name, description, sort_order, archived";
 const LANE_COLUMNS: &str = "id, project_id, name, status, sort_order";
 const TASK_COLUMNS: &str = "t.id, t.project_id, t.lane_id, t.title, t.notes, t.status, t.priority, t.due_date, \
      t.sort_order, t.created_at, t.completed_at, t.number, \
@@ -384,6 +385,12 @@ fn add_connector_state(conn: &Connection) -> Result<(), CoreError> {
         ",
     )?;
     Ok(())
+}
+
+fn ensure_module_archive_and_task_agent(conn: &Connection) -> Result<(), CoreError> {
+    // Earlier builds used the previous schema version for either agent columns or module archiving.
+    ensure_task_agent(conn)?;
+    add_column(conn, "module", "archived", "INTEGER NOT NULL DEFAULT 0")
 }
 
 pub(crate) fn connector_state(conn: &Connection, connector: &str) -> Result<HashMap<String, String>, CoreError> {
@@ -1061,6 +1068,7 @@ fn module_from_row(row: &Row) -> rusqlite::Result<Module> {
         name: row.get(2)?,
         description: row.get(3)?,
         sort_order: row.get(4)?,
+        archived: row.get(5)?,
     })
 }
 
@@ -1112,12 +1120,19 @@ pub(crate) fn module(conn: &Connection, id: &str) -> Result<Module, CoreError> {
 
 pub(crate) fn write_module(conn: &Connection, module: &Module) -> Result<(), CoreError> {
     conn.prepare_cached(
-        "INSERT INTO module (id, project_id, name, description, sort_order) VALUES (?1, ?2, ?3, ?4, ?5)
+        "INSERT INTO module (id, project_id, name, description, sort_order, archived) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
          ON CONFLICT (id) DO UPDATE SET
              project_id = excluded.project_id, name = excluded.name,
-             description = excluded.description, sort_order = excluded.sort_order",
+             description = excluded.description, sort_order = excluded.sort_order, archived = excluded.archived",
     )?
-    .execute(params![module.id, module.project_id, module.name, module.description, module.sort_order])?;
+    .execute(params![
+        module.id,
+        module.project_id,
+        module.name,
+        module.description,
+        module.sort_order,
+        module.archived
+    ])?;
     Ok(())
 }
 

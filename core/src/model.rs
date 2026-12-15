@@ -268,6 +268,8 @@ pub struct Module {
     #[serde(default)]
     pub description: String,
     pub sort_order: i64,
+    #[serde(default)]
+    pub archived: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
