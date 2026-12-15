@@ -104,6 +104,8 @@ extension SnapshotRunner {
             model.selectedTaskID = nil
         }
 
+        await checkQuestion(model: model, window: window, output: output)
+
         // Reset…: back to just added. Settings, secrets, schedule, and what it kept in the store go.
         _ = model.attempt { try model.store.setConnectorState(connector: "s3", set: ["base_sent": "true"], unset: [], clear: false) }
         await model.resetConnector(s3)
@@ -113,6 +115,69 @@ extension SnapshotRunner {
         if reset?.enabled != false || reset?.missing.isEmpty != false || reset?.every == "0 9 * * 1-5" || !kept.isEmpty {
             fail("CONNECTORS reset left something behind")
         }
+    }
+
+    /// A connector that asks: its question shows over the window, and a choice runs its action.
+    private static func checkQuestion(model: AppModel, window: NSWindow, output: URL) async {
+        let folder = URL(fileURLWithPath: NSTemporaryDirectory()).appending(path: "openboard-snap-asker")
+        try? FileManager.default.removeItem(at: folder)
+        try? FileManager.default.createDirectory(at: folder.appending(path: "bin"), withIntermediateDirectories: true)
+        let manifest = """
+        {"id": "asker", "name": "Asker", "version": "0.1.0", "run": {"macos": "bin/run", "linux": "bin/run"},
+         "mode": "manual", "permissions": ["read"],
+         "actions": [{"id": "ask", "label": "Ask", "hidden": true}, {"id": "send", "label": "Send", "hidden": true}, {"id": "discard", "label": "Discard", "hidden": true}],
+         "contract": 1}
+        """
+        let message = "While S3 Sync wasn’t syncing here, 3 changes were made on this Mac:\\n  • Deleted project Website (WEB)\\n  • Home (HOME): 2 work items changed\\n\\nSend them, and your other devices (MacBook Pro) get them too: Website is deleted there as well.\\nDiscard them, and this Mac takes the shared board back: Website comes back here. They stay in History."
+        let script = """
+        #!/bin/sh
+        cat > /dev/null
+        if [ "$2" = "ask" ]; then
+          echo '{"status": "Waiting for you: 3 changes made here were never synced"}'
+          printf '%s\\n' '{"question": {"title": "This Mac has changes that were never synced", "message": "\(message)", "choices": [{"action": "discard", "label": "Discard on This Mac"}, {"action": "send", "label": "Send to Other Devices", "destructive": true}]}}'
+          exit 0
+        fi
+        echo "{\\"status\\": \\"Answered $2\\"}"
+        """
+        try? manifest.write(to: folder.appending(path: "connector.json"), atomically: true, encoding: .utf8)
+        let program = folder.appending(path: "bin/run")
+        try? script.write(to: program, atomically: true, encoding: .utf8)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: program.path)
+        guard model.addConnector(at: folder) != nil else {
+            fail("QUESTION could not add the asking connector: \(model.errorMessage ?? "-")")
+            return
+        }
+        // An action that asks, standing in for a run (snapshot runs may not run the scheduler).
+        let hub = model.connectorHub
+        let asked = await Task.detached { Result { try hub.runAction(id: "asker", action: "ask", input: nil) } }.value
+        if case .failure(let error) = asked { log("QUESTION ask failed: \(error.userMessage)") }
+        model.errorMessage = nil
+        for _ in 0..<40 where model.connectorAsking == nil {
+            try? await Task.sleep(for: .milliseconds(150))
+            model.reloadConnectors()
+        }
+        let asking = model.connectorAsking
+        log("QUESTION shown over the window: \(asking?.id ?? "nothing"), choices \(asking?.question?.choices.map(\.label) ?? [])")
+        if asking?.id != "asker" { fail("QUESTION not shown over the window") }
+        for (mode, appearance) in modes {
+            NSApp.appearance = NSAppearance(named: appearance)
+            try? await Task.sleep(for: .milliseconds(600))
+            capture(window.attachedSheet ?? window, to: output.appending(path: "connector-question-\(mode).png"))
+        }
+        NSApp.appearance = NSAppearance(named: .aqua)
+        // Decide Later: not shown again; its row still has it.
+        if let asking { model.putOffQuestion(asking) }
+        model.connectorAsking = nil
+        model.reloadConnectors()
+        log("QUESTION after Decide Later: shown \(model.connectorAsking != nil), row keeps it \(model.connector(withID: "asker")?.question != nil)")
+        if model.connectorAsking != nil { fail("QUESTION came back after Decide Later") }
+        if let pending = model.connector(withID: "asker"), let choice = pending.question?.choices.first {
+            await model.answerConnector(pending, choice: choice)
+        }
+        let answered = model.connector(withID: "asker")
+        log("QUESTION answered: status '\(answered?.lastRun?.status ?? "-")', question left \(answered?.question != nil)")
+        if answered?.question != nil || answered?.lastRun?.status != "Answered discard" { fail("QUESTION choice didn't run its action") }
+        if let answered { await model.removeConnector(answered) }
     }
 
     private static func fail(_ line: String) {

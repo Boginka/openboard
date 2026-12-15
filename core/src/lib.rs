@@ -6,6 +6,7 @@ pub mod cli;
 mod clock;
 pub mod connector;
 mod db;
+mod discard;
 mod error;
 mod feed;
 pub mod ffi;

@@ -23,14 +23,14 @@ in any app; every ❌ below is an absent feature, not a broken one.
 
 ## Summary
 
-Counts generated mechanically from the tables below (119 feature rows; a cell's first
+Counts generated mechanically from the tables below (120 feature rows; a cell's first
 symbol decides it, so "❌ GUI · ✅ CLI" counts as ❌).
 
 | Platform | ✅ Full | ◐ Partial | ❌ Missing in GUI | Rows |
 |---|---|---|---|---|
-| macOS | 95 | 11 | 13 | 119 |
-| Windows | 77 | 25 | 17 | 119 |
-| Linux | 28 | 49 | 42 | 119 |
+| macOS | 96 | 11 | 13 | 120 |
+| Windows | 77 | 25 | 18 | 120 |
+| Linux | 28 | 49 | 43 | 120 |
 
 Headline gaps:
 
@@ -218,6 +218,7 @@ Headline gaps:
 | Scheduler runs while the app is open | ✅ in-process hub, 1s generation poll | ❌ run `connector serve` separately | ❌ run `connector serve` separately |
 | Attention indicator outside Settings | ✅ puzzle button appears in the bottom bar while a connector needs attention | ❌ | ❌ |
 | Run All Connectors from menu/palette | ✅ ⌥⌘R | ❌ CLI (`connector run ID` each, or `connector serve`) | ❌ CLI (`connector run ID` each, or `connector serve`) |
+| Connector questions (e.g. S3 Sync's Send or Discard after rejoining) | ✅ dialog over the window with Decide Later, and on the connector's row | ❌ CLI (`connector run ID` prints it; `--action` answers) | ❌ CLI (`connector run ID` prints it; `--action` answers) |
 
 ## 12. Keyboard, menus, platform & agent entry points
 

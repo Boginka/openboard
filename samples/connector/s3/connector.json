@@ -26,5 +26,9 @@
     { "key": "device_name", "label": "This device's name", "type": "text",
       "placeholder": "MacBook Air", "help": "Shown to your other devices. The computer's name if left empty." }
   ],
+  "actions": [
+    { "id": "send", "label": "Send to Other Devices", "hidden": true },
+    { "id": "discard", "label": "Discard on This Device", "hidden": true }
+  ],
   "contract": 1
 }

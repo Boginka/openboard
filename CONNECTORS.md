@@ -67,7 +67,7 @@ inbox/
 | `check` | no | `true` if it answers `check` (Validate). |
 | `on_remove` | no | `true` if it answers `remove`, to tidy up outside OpenBoard before it's removed or reset. |
 | `settings`, `project_settings` | no | Fields people fill in; below. |
-| `actions` | no | Buttons: `{"id": "import", "label": "Import File…", "input": "file"}`; `input` is `file`, `folder`, or left out. |
+| `actions` | no | Buttons: `{"id": "import", "label": "Import File…", "input": "file"}`; `input` is `file`, `folder`, or left out. `"hidden": true` gives it no button: it answers a question (below) or `--action`. |
 | `contract` | yes | `1`. A newer contract than OpenBoard knows is refused. |
 
 ### Modes
@@ -98,7 +98,7 @@ while it runs.
 | `links` | `connect`, `connect-state`, `disconnect` |
 | `create` | adding and editing projects, lanes, labels, modules |
 | `delete` | `delete` |
-| `apply` | `apply`, `import` |
+| `apply` | `apply`, `import`, `discard-changes` |
 | `network` | nothing; shown so people know it goes online |
 
 A connector may always use `connector-state` for its own id, and `changes --connector` with its own
@@ -174,6 +174,11 @@ Stdout lines that are JSON objects:
 - `{"progress": 0.4}`: from 0 to 1.
 - `{"error": "Token expired", "setting": "token"}`: shown on its row; `setting` (optional) marks
   that field.
+- `{"question": {"title": "…", "message": "…", "choices": [{"action": "send", "label": "Send",
+  "destructive": true}]}}`: asks the person to choose. The app shows it over the window (with
+  Decide Later) and on its row; `openboard connector run` prints it. Each choice is one of its
+  actions (1 to 3), run when it's picked (`--action send` on the command line); `destructive` shows
+  it in red. It stays until a later run or action ends without asking.
 
 Every other line, and all of stderr, goes to its log (`openboard connector log ID`), kept to about
 256 KB. Exit code 0 is success. Anything else, or an `error` line, marks it as needing attention.
@@ -182,6 +187,10 @@ Every other line, and all of stderr, goes to its log (`openboard connector log I
 
 Everything goes through `$OPENBOARD`: the commands in `openboard help`. A few are for connectors:
 
+- `openboard discard-changes --after SEQ`: takes back this device's own changes after `SEQ` that
+  were never sent, as if they hadn't been made: fields get their old values, new items go, and what
+  they deleted is built again from the feed. Each stays in History as `discarded`. Refused once
+  another device's changes came in after them. S3 Sync uses it when someone picks Discard.
 - `openboard batch`: many calls in one transaction, as JSON lines on stdin
   (`{"tool": "create_task", "args": {"project": "WEB", "title": "…"}}`); `"$1.id"` is call 1's
   answer's id. The first failure saves nothing.

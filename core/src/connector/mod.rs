@@ -60,6 +60,41 @@ pub struct ProjectSaved {
     pub secrets: Vec<String>,
 }
 
+/// What a run asked the person (a `{"question": …}` line). Each choice is one of its actions, which
+/// runs when it's picked; until then the question stays with the last run.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Question {
+    pub title: String,
+    #[serde(default)]
+    pub message: String,
+    pub choices: Vec<Choice>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Choice {
+    pub action: String,
+    pub label: String,
+    /// It does something that's hard to take back (the app shows it in red).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub destructive: bool,
+}
+
+impl Question {
+    /// Why it can't be shown: no title, one to three choices, each one of the manifest's actions.
+    pub fn problem(&self, manifest: &Manifest) -> Option<String> {
+        if self.title.trim().is_empty() {
+            return Some("a question needs a title".into());
+        }
+        if self.choices.is_empty() || self.choices.len() > 3 {
+            return Some("a question has one to three choices".into());
+        }
+        self.choices
+            .iter()
+            .find(|choice| !manifest.actions.iter().any(|action| action.id == choice.action))
+            .map(|choice| format!("the choice '{}' isn't one of its actions", choice.action))
+    }
+}
+
 /// How the last run went.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct LastRun {
@@ -75,6 +110,9 @@ pub struct LastRun {
     /// The setting the error points at.
     #[serde(default)]
     pub setting: String,
+    /// What it's waiting for the person to choose.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<Question>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

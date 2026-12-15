@@ -133,6 +133,31 @@ private struct ConnectorRow: View {
                         .foregroundStyle(.secondary)
                 }
             }
+            if let question = connector.question, !connector.running {
+                VStack(alignment: .leading, spacing: 8) {
+                    Label(question.title, systemImage: "questionmark.circle.fill")
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(.orange)
+                    Text(question.message)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack {
+                        Spacer()
+                        ForEach(question.choices, id: \.action) { choice in
+                            Button(actionRunning == choice.action ? "\(choice.label)…" : choice.label,
+                                   role: choice.destructive ? .destructive : nil) {
+                                Task {
+                                    actionRunning = choice.action
+                                    await model.answerConnector(connector, choice: choice)
+                                    actionRunning = nil
+                                }
+                            }
+                            .disabled(actionRunning != nil)
+                        }
+                    }
+                }
+            }
             if let answer {
                 Label(answer.message, systemImage: answer.ok ? "checkmark.circle.fill" : "xmark.octagon.fill")
                     .foregroundStyle(answer.ok ? AnyShapeStyle(.green) : AnyShapeStyle(.red))

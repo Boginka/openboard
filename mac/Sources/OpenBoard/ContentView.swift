@@ -394,5 +394,19 @@ private struct TaskAndErrorPrompts: ViewModifier {
             } message: { message in
                 Text(message)
             }
+            .alert(
+                model.connectorAsking?.question?.title ?? "",
+                isPresented: isPresent(model, \.connectorAsking),
+                presenting: model.connectorAsking
+            ) { connector in
+                ForEach(connector.question?.choices ?? [], id: \.action) { choice in
+                    Button(choice.label, role: choice.destructive ? .destructive : nil) {
+                        Task { await model.answerConnector(connector, choice: choice) }
+                    }
+                }
+                Button("Decide Later", role: .cancel) { model.putOffQuestion(connector) }
+            } message: { connector in
+                Text(connector.question?.message ?? "")
+            }
     }
 }

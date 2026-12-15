@@ -92,6 +92,11 @@ device go.
   field the later one wins on every device. Work item numbers that clash are renumbered.
 - **The bucket only grows.** Old change objects are never deleted. A board's changes are small (a
   few KB a day), but a later version could write fresh bases and drop the changes they cover.
+- **Coming back after a remove or reset**: if this device changed the board while it wasn't
+  syncing (deleted a project, say), it doesn't send that straight away. It asks: **Send to Other
+  Devices** (they get the changes, deletions included), or **Discard on This Mac** (nothing is sent,
+  and this device takes the shared board back; the changes stay in History). Until you choose, it
+  doesn't sync. On the command line: `openboard connector run s3 --action send` or `--action discard`.
 - **Removing or resetting the connector** takes this device out of `devices/` first, so the others
   stop naming it. What it sent stays: the others built on it, and a device that joins later needs it.
 - **Lost a device?** Its objects stay and do no harm. Delete `base/<device>.jsonl.enc`,

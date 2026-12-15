@@ -55,6 +55,21 @@ pub struct ConnectorActionInfo {
     pub input: String,
 }
 
+/// What a run asked the person; each choice runs one of its actions (`run_action`).
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct ConnectorQuestion {
+    pub title: String,
+    pub message: String,
+    pub choices: Vec<ConnectorChoice>,
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct ConnectorChoice {
+    pub action: String,
+    pub label: String,
+    pub destructive: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct ConnectorPermission {
     pub name: String,
@@ -108,8 +123,10 @@ pub struct ConnectorInfo {
     /// The newest status line of the run going on now.
     pub live_status: String,
     pub progress: Option<f64>,
-    /// Why it needs a look (a failed run, a missing setting), or empty.
+    /// Why it needs a look (a failed run, a missing setting, a question), or empty.
     pub attention: String,
+    /// What its last run asked, waiting for a choice.
+    pub question: Option<ConnectorQuestion>,
     pub folder: String,
 }
 
@@ -187,8 +204,25 @@ impl ConnectorHub {
             setting: run.setting.clone(),
         });
         let on = saved.enabled || !projects.is_empty();
+        let question =
+            installed.last_run.as_ref().and_then(|run| run.question.as_ref()).map(|question| ConnectorQuestion {
+                title: question.title.clone(),
+                message: question.message.clone(),
+                choices: question
+                    .choices
+                    .iter()
+                    .map(|choice| ConnectorChoice {
+                        action: choice.action.clone(),
+                        label: choice.label.clone(),
+                        destructive: choice.destructive,
+                    })
+                    .collect(),
+            });
         let attention = match &installed.last_run {
             _ if saved.enabled && !missing.is_empty() => format!("Needs {}.", missing.join(", ")),
+            _ if running.is_none() && question.is_some() => {
+                question.as_ref().map(|q| q.title.clone()).unwrap_or_default()
+            }
             Some(run) if on && running.is_none() && !run.error.is_empty() => run.error.clone(),
             _ => String::new(),
         };
@@ -221,6 +255,7 @@ impl ConnectorHub {
             actions: manifest
                 .actions
                 .iter()
+                .filter(|action| !action.hidden)
                 .map(|action| ConnectorActionInfo {
                     id: action.id.clone(),
                     label: action.label.clone(),
@@ -238,6 +273,7 @@ impl ConnectorHub {
             live_status: running.map(|(status, _)| status.clone()).unwrap_or_default(),
             progress: running.and_then(|(_, progress)| *progress),
             attention,
+            question,
             folder: installed.folder.to_string_lossy().into_owned(),
         }
     }
@@ -630,10 +666,10 @@ mod tests {
                 { "key": "repo", "label": "Repo", "type": "choice", "options_from": "repos", "default": "a/b" }
             ],
             "project_settings": [{ "key": "lane", "label": "Lane", "type": "lane" }],
-            "actions": [{ "id": "import", "label": "Import…", "input": "file" }],
+            "actions": [{ "id": "import", "label": "Import…", "input": "file" }, { "id": "send", "label": "Send", "hidden": true }],
             "contract": 1
         });
-        let script = "#!/bin/sh\ncat >/dev/null\ncase \"$1\" in\n  run) echo '{\"status\": \"Ran\"}' ;;\n  check) echo '{\"ok\": true, \"message\": \"Hello\"}' ;;\n  options) echo '{\"options\": [{\"value\": \"o/r\", \"label\": \"o/r (public)\"}, \"x/y\"]}' ;;\n  action) echo '{\"error\": \"Bad file\"}'; exit 1 ;;\n  remove) echo gone >> \"$OPENBOARD_STORE.tidied\"; echo '{\"error\": \"Bucket unreachable\"}'; exit 1 ;;\nesac\n";
+        let script = "#!/bin/sh\ncat >/dev/null\ncase \"$1\" in\n  run) echo '{\"status\": \"Ran\"}'; echo '{\"question\": {\"title\": \"Send it?\", \"choices\": [{\"action\": \"send\", \"label\": \"Send\"}]}}' ;;\n  check) echo '{\"ok\": true, \"message\": \"Hello\"}' ;;\n  options) echo '{\"options\": [{\"value\": \"o/r\", \"label\": \"o/r (public)\"}, \"x/y\"]}' ;;\n  action) echo '{\"error\": \"Bad file\"}'; exit 1 ;;\n  remove) echo gone >> \"$OPENBOARD_STORE.tidied\"; echo '{\"error\": \"Bucket unreachable\"}'; exit 1 ;;\nesac\n";
         let (source, connectors) = fixture(manifest, script);
         let dir = tempfile_dir();
         let store_path = dir.join("store.sqlite").to_string_lossy().into_owned();
@@ -645,6 +681,7 @@ mod tests {
         assert_eq!((proposal.installed_version.clone(), proposal.permissions[0].is_new), (None, true));
         let added = hub.add(source.to_string_lossy().into()).unwrap();
         assert_eq!((added.mode.as_str(), added.check, added.actions[0].input.as_str()), ("manual", true, "file"));
+        assert_eq!(added.actions.len(), 1, "a hidden action has no button");
         assert_eq!(added.settings[1].default_json.as_deref(), Some("\"a/b\""));
         assert!(!added.permissions[0].is_new);
         let generation = hub.generation();
@@ -681,7 +718,9 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "the run never ended");
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert_eq!(hub.get("echo".into()).unwrap().attention, "");
+        let asked = hub.get("echo".into()).unwrap();
+        assert_eq!(asked.attention, "Send it?");
+        assert_eq!(asked.question.unwrap().choices[0].action, "send");
         assert!(hub.log("echo".into()).unwrap().contains("--- exit 0 ---"));
         hub.stop();
 

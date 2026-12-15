@@ -141,6 +141,41 @@ extension AppModel {
         return answer
     }
 
+    // MARK: Questions
+
+    /// Shows a connector's question over the window when nothing else is open and it wasn't put off.
+    func offerConnectorQuestion() {
+        guard !isPresentingSomething else { return }
+        connectorAsking = connectors.first { connector in
+            guard let question = connector.question, !connector.running else { return false }
+            return !putOffQuestions.contains(Self.questionKey(connector.id, question))
+        }
+    }
+
+    /// Decide Later: it isn't shown over the window again until it changes or the app restarts; its
+    /// row in Settings › Connectors still has it.
+    func putOffQuestion(_ connector: ConnectorInfo) {
+        if let question = connector.question {
+            putOffQuestions.insert(Self.questionKey(connector.id, question))
+        }
+    }
+
+    /// Runs the action behind a choice, off the main thread (it can take a while, like a sync).
+    func answerConnector(_ connector: ConnectorInfo, choice: ConnectorChoice) async {
+        let hub = connectorHub, id = connector.id, action = choice.action
+        let result = await Task.detached { Result { try hub.runAction(id: id, action: action, input: nil) } }.value
+        switch result {
+        case .success(let answer) where !answer.ok: errorMessage = answer.message
+        case .success: break
+        case .failure(let error): errorMessage = error.userMessage
+        }
+        reloadConnectors()
+    }
+
+    private static func questionKey(_ id: String, _ question: ConnectorQuestion) -> String {
+        [id, question.title, question.message].joined(separator: "\n")
+    }
+
     /// Opens Settings on the Connectors pane.
     func showConnectors() {
         defaults.set(SettingsTab.connectors.rawValue, forKey: SettingKey.settingsTab)

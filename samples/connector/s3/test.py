@@ -168,6 +168,12 @@ class Device:
         self.store = os.path.join(self.folder, "store.sqlite")
         open(self.store, "w").close()
         self.ob("connector", "add", os.path.join(HERE), "--yes")
+        self.given = (name, endpoint, passphrase, secret, prefix)
+        self.setup()
+
+    def setup(self):
+        """Fills in its settings, as someone setting it up again after a reset would."""
+        name, endpoint, passphrase, secret, prefix = self.given
         for key, value in (("endpoint", endpoint), ("bucket", "boards"), ("region", "us-east-1"),
                            ("device_name", "Mac " + name)) + ((("prefix", prefix),) if prefix else ()):
             self.ob("connector", "set", "s3", key, value)
@@ -329,6 +335,42 @@ def main():
               "an unreadable object is named: {}".format(answer))
         check(f.json("show", e_task)["title"] == "Past the bad object", "and what comes after it still syncs")
         check("error" not in f.run(), "it's skipped for good, not read again every run")
+
+        # Set up again after a reset, a device asks before it sends what was done on it meanwhile.
+        g = Device(root, "G", endpoint, prefix="three/")
+        h = Device(root, "H", endpoint, prefix="three/")
+        g.ob("project-add", "Garden", "--key", "GDN")
+        for title in ("Water", "Weed", "Prune"):
+            g.ob("add", "GDN", title)
+        check("question" not in g.run() and "question" not in h.run(), "joining the first time asks nothing")
+        check(h.board() == g.board(), "H has G's board")
+        h.ob("edit", "GDN-2", "--title", "Never mind")
+        h.sync(), g.sync()
+        h.json("connector", "reset", "s3", "--yes")
+        h.ob("delete", "GDN-1", "--yes")
+        h.ob("edit", "GDN-3", "--title", "Renamed away")
+        h.setup()
+        asked = h.run()
+        question = asked.get("question") or {}
+        check(asked["status"].startswith("Waiting for you: 2 changes"), "it waits: " + asked["status"])
+        check("Garden (GDN): 1 work item deleted, 1 changed" in question.get("message", ""),
+              "the question says what was done: {}".format(question))
+        check([choice["action"] for choice in question.get("choices", [])] == ["discard", "send"],
+              "its choices are its two actions")
+        check("question" in h.run() and g.sync() == "Up to date", "until it's answered nothing syncs")
+        discarded = h.run("--action", "discard")
+        check(discarded["status"].startswith("Discarded 2 changes made here"), "discarded: " + discarded["status"])
+        check(h.board() == g.board(), "and the shared board is back: the deleted item too")
+        check(h.json("show", "GDN-2")["title"] == "Never mind", "what it sent before it left stays")
+        check("question" not in h.run() and g.sync() == "Up to date", "then it syncs as before, asking nothing")
+        # Again, sending this time: the others get it.
+        h.json("connector", "reset", "s3", "--yes")
+        h.ob("edit", "GDN-3", "--title", "Sent after all")
+        h.setup()
+        check("question" in h.run(), "it asks again")
+        h.run("--action", "send")
+        g.sync()
+        check(g.json("show", "GDN-3")["title"] == "Sent after all", "sent: the others get it")
 
         # Removed or reset, a device leaves the folder's list; what it sent stays for the others.
         f_entry = ("boards", "two/devices/{}.json".format(f.device()))

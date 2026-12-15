@@ -1183,6 +1183,11 @@ impl ProjectStore {
         crate::apply::apply(&self.connection(), lines)
     }
 
+    /// Takes back this device's own changes after `after` that were never sent (see `discard`).
+    pub(crate) fn discard_changes(&self, after: i64) -> Result<crate::discard::Discarded, CoreError> {
+        crate::discard::discard(&self.connection(), after)
+    }
+
     #[cfg(test)]
     pub(crate) fn tests_connection(&self) -> MutexGuard<'_, Connection> {
         self.connection()

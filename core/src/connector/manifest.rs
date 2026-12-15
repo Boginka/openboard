@@ -185,6 +185,9 @@ pub struct Action {
     pub label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<ActionInput>,
+    /// No button of its own: it answers a question a run asked (or `--action`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

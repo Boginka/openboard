@@ -86,6 +86,8 @@ openboard connector-state github [--position SEQ] [--set KEY=VALUE]… [--unset 
 openboard apply < CHANGES                           apply change lines from another device: per
                                                     field the newest edit wins, older ones are kept
                                                     in History
+openboard discard-changes --after SEQ               take back this device's own changes after SEQ
+                                                    that were never sent (for sync connectors)
 openboard batch < CALLS                             many calls, one transaction: JSON lines like
                                                     {"tool": "update_task", "args": {"id": "WEB-12", …}};
                                                     "$1.id" is call 1's answer's id; the first failure

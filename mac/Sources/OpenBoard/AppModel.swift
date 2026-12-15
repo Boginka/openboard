@@ -81,6 +81,8 @@ final class AppModel {
     let defaults: UserDefaults
     /// Installed connectors: their settings, and the scheduler that runs them while the app is open.
     let connectorHub: ConnectorHub
+    /// Questions put off with Decide Later, by connector and text.
+    @ObservationIgnored var putOffQuestions: Set<String> = []
     private(set) var connectors: [ConnectorInfo] = []
     /// False when `openboard connector serve` runs the connectors, so the app only shows them.
     private(set) var runsConnectors = false
@@ -208,6 +210,11 @@ final class AppModel {
     var taskPendingDeletion: TaskItem? {
         didSet { if taskPendingDeletion != nil { opened(.taskDeletion) } }
     }
+    /// A connector whose last run asked a question, shown over the window until it's answered or
+    /// put off (`AppModel+Connectors.swift`).
+    var connectorAsking: ConnectorInfo? {
+        didSet { if connectorAsking != nil { opened(.connectorQuestion) } }
+    }
     var moduleBeingEdited: Module? {
         didSet { if moduleBeingEdited != nil { opened(.moduleEditor) } }
     }
@@ -254,6 +261,7 @@ final class AppModel {
     func reloadConnectors() {
         seenConnectorGeneration = connectorHub.generation()
         connectors = attempt { try connectorHub.list() } ?? connectors
+        offerConnectorQuestion()
         SettingEntry.connectorEntries = connectors.flatMap { connector in
             [SettingEntry(id: SettingEntry.connectorID(connector.id, ""), pane: .connectors, title: connector.name,
                           keywords: "connector sync integration " + connector.id)]
@@ -573,6 +581,7 @@ final class AppModel {
     enum Presentation {
         case commit, search, newTask, addLink, themeEditor, iconEditor, manageProjects, archive, projectSettings
         case projectDeletion, laneRename, laneDeletion, taskDeletion, moduleEditor, newModule, projectList
+        case connectorQuestion
     }
 
     @ObservationIgnored private var isClosingPresentations = false
@@ -599,6 +608,17 @@ final class AppModel {
         if kept != .moduleEditor { moduleBeingEdited = nil }
         if kept != .newModule { isCreatingModule = false }
         if kept != .projectList { isShowingProjectList = false }
+        if kept != .connectorQuestion { connectorAsking = nil }
+    }
+
+    /// Something is open over the window (a sheet, a prompt, search), so a question waits its turn
+    /// rather than closing it.
+    var isPresentingSomething: Bool {
+        commitBeingViewed != nil || isSearching || taskDraft != nil || themeEditorProjectID != nil
+            || iconEditorProjectID != nil || isManagingProjects || archiveProjectID != nil || projectBeingEdited != nil
+            || projectPendingDeletion != nil || laneBeingRenamed != nil || lanePendingDeletion != nil
+            || taskPendingDeletion != nil || moduleBeingEdited != nil || isCreatingModule || isShowingProjectList
+            || connectorAsking != nil || errorMessage != nil
     }
 
     /// Runs a store call. A failure is shown to the user (`errorMessage`) and returns nil, so callers

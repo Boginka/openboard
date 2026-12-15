@@ -234,6 +234,9 @@ pub fn run(store: &Arc<ProjectStore>, store_path: &str, args: &[String]) -> Resu
             if let Some(reply) = outcome.answer {
                 answer["answer"] = reply;
             }
+            if let Some(question) = outcome.question {
+                answer["question"] = json!(question);
+            }
             if outcome.exit_code == Some(0) {
                 Ok(answer)
             } else {
@@ -308,7 +311,8 @@ fn every(installed: &Installed) -> Option<String> {
 fn last_run(installed: &Installed) -> Value {
     installed.last_run.as_ref().map_or(Value::Null, |run| {
         json!({ "call": run.call, "started": format_time(run.started_at), "seconds": (run.ended_at - run.started_at) as f64 / 1000.0,
-            "exit_code": run.exit_code, "status": run.status, "error": run.error, "setting": run.setting })
+            "exit_code": run.exit_code, "status": run.status, "error": run.error, "setting": run.setting,
+            "question": run.question })
     })
 }
 
