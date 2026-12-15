@@ -194,16 +194,23 @@ Agents use the same names and rules as the app, and archive instead of delete. T
 
 ## How it's built
 
-```text
-SwiftUI app (mac/)                 GTK 4 app (linux/, Rust)    WinUI 3 app (windows/, C#)
-   |  Swift bindings (UniFFI)         |  direct crate dep         |  JSON C ABI (core/src/ffi.rs)
-Rust core (core/): models, rules, SQLite, export and import, the agent command
-```
+Three native apps share one Rust core (`core/`): models, rules, SQLite, export and import, and the
+agent command.
 
-Data: `~/Library/Application Support/OpenBoard/OpenBoard.sqlite` on Mac,
-`%APPDATA%\OpenBoard\OpenBoard.sqlite` on Windows, and `~/.local/share/OpenBoard/OpenBoard.sqlite`
-on Linux. The website is in [site/](site/README.md). The second half of [AGENTS.md](AGENTS.md) is
-the map of the code and its rules, for people and agents changing it.
+| Platform | UI | Bridge to the core |
+| --- | --- | --- |
+| macOS | SwiftUI in `mac/` | UniFFI Swift bindings |
+| Windows | WinUI 3 in `windows/` (C#) | JSON C ABI (`core/src/ffi.rs`) |
+| Linux | GTK 4 in `linux/` (Rust) | direct crate dependency |
+
+| Platform | Data file |
+| --- | --- |
+| macOS | `~/Library/Application Support/OpenBoard/OpenBoard.sqlite` |
+| Windows | `%APPDATA%\OpenBoard\OpenBoard.sqlite` |
+| Linux | `~/.local/share/OpenBoard/OpenBoard.sqlite` |
+
+The website is in [site/](site/README.md). The second half of [AGENTS.md](AGENTS.md) is the map of
+the code and its rules, for people and agents changing it.
 
 ## Contributing
 
