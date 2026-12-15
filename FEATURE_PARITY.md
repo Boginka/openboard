@@ -23,14 +23,14 @@ in any app; every ❌ below is an absent feature, not a broken one.
 
 ## Summary
 
-Counts generated mechanically from the tables below (119 feature rows; a cell's first
+Counts generated mechanically from the tables below (120 feature rows; a cell's first
 symbol decides it, so "❌ GUI · ✅ CLI" counts as ❌).
 
 | Platform | ✅ Full | ◐ Partial | ❌ Missing in GUI | Rows |
 |---|---|---|---|---|
-| macOS | 95 | 11 | 13 | 119 |
-| Windows | 77 | 25 | 17 | 119 |
-| Linux | 28 | 49 | 42 | 119 |
+| macOS | 95 | 11 | 14 | 120 |
+| Windows | 78 | 25 | 17 | 120 |
+| Linux | 28 | 49 | 43 | 120 |
 
 Headline gaps:
 
@@ -94,6 +94,7 @@ Headline gaps:
 |---|---|---|---|
 | Kanban board with backlog-first column toggle | ✅ lanes 240–300pt, shrink to 240 before scrolling | ✅ width clamped 240–380 | ✅ 304px columns |
 | Board cards: type/id/title/property chips | ✅ priority, ≤2 labels or "N labels", module, due, agent | ✅ same (priority as an icon in the ID row) + blocked chip (board only) | ◐ every label as its own chip (no ≤2 / "N labels" cap); labels and module only on the current project's board; no blocked chip |
+| Priority fades to neutral gray on done items | ❌ stays in priority color (Urgent stays red) | ✅ Urgent badge and signal bars use gray/tertiary on board, list, and Home; green reserved for Done/Improvement | ❌ stays in priority color |
 | Card density Comfortable/Compact | ✅ | ✅ | ✅ |
 | Click card selects; click title again renames inline | ✅ board; in List, double-click the title renames | ◐ board only; in List, double-click opens the edit sheet | ◐ click selects; no inline rename (panel title only) |
 | Drag card between lanes / reorder in lane | ✅ live lifted overlay, glides into slot | ✅ ghost card, 185ms landing glide | ◐ GTK system drag, snapshot icon, hovered column tinted; no insertion indicator or reflow |
@@ -317,8 +318,9 @@ binary on all three platforms, and the GUIs above simply don't expose them.
   icon; Settings buttons that copy `claude mcp add` commands for Windows and WSL; PATH
   install toggle; honours the Windows Animations setting and High Contrast; notes editor
   with its own 200-step undo/redo and plain-text paste; per-project board display settings
-  (`boardPrefs` in `settings.json`); `AutomationId`s on nearly every interactive element
-  (not the Add Link dialog's fields) driving the WinApp UI tests.
+  (`boardPrefs` in `settings.json`); priority icons fade to neutral gray on done items;
+  `AutomationId`s on nearly every interactive element (not the Add Link dialog's fields)
+  driving the WinApp UI tests.
 - **Linux:** compact mode under 1100px (panel replaces sidebar, Home stacks) for tiling
   compositors; Cairo-drawn 16px-grid UI icons with no icon-theme dependency (project
   symbols on a 256 grid from Phosphor paths); bundled Inter font registered process-only
