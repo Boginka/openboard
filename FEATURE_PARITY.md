@@ -23,20 +23,22 @@ in any app; every ❌ below is an absent feature, not a broken one.
 
 ## Summary
 
-Counts generated mechanically from the tables below (118 feature rows; a cell's first
+Counts generated mechanically from the tables below (119 feature rows; a cell's first
 symbol decides it, so "❌ GUI · ✅ CLI" counts as ❌).
 
 | Platform | ✅ Full | ◐ Partial | ❌ Missing in GUI | Rows |
 |---|---|---|---|---|
-| macOS | 95 | 11 | 12 | 118 |
-| Windows | 76 | 25 | 17 | 118 |
-| Linux | 28 | 49 | 41 | 118 |
+| macOS | 95 | 11 | 13 | 119 |
+| Windows | 77 | 25 | 17 | 119 |
+| Linux | 28 | 49 | 42 | 119 |
 
 Headline gaps:
 
 - **macOS** is the most complete GUI (only one with connector management, commit details,
   read-only outside-link chips), but like Linux it has **no internal task links in the
-  GUI** — Windows has them fully, and the core/UniFFI bridge exposes them unused.
+  GUI** — Windows has them fully, and the core/UniFFI bridge exposes them unused. Board
+  display options (layout, backlog, density, swimlanes, done window, card fields/style)
+  are still one global setting; Windows keeps them per project.
 - **Windows** matches macOS on everyday features but is capped by its bridge and wrapper:
   `core/src/ffi.rs` has no `project_repository`, `set_project_repository`,
   `commit_details`, or `resolve_commit`, and no connector hub (that is UniFFI-only); the
@@ -147,6 +149,7 @@ Headline gaps:
 | Filter state persistence | ◐ session only; cleared on project/Home change and when a task opens from Home, search, or Overview; kept across tabs | ◐ same as macOS | ◐ session only; also cleared on every tab switch and when opening a List/Home row |
 | Active module scope chip with clear | ✅ module chip (no label chip) | ✅ module scope chip | ✅ pill with ✕ clears it (Filters button also tinted) |
 | Display menu: card fields, backlog, density, done window | ✅ | ✅ (+ swimlanes here, not in Settings) | ✅ (+ card glass/solid; no swimlanes anywhere) |
+| Board display settings per project | ❌ one global UserDefaults set for every project | ✅ layout, backlog, density, swimlanes, done window, card fields, and card style under `boardPrefs` in `settings.json`; a project with none starts from the previous global value | ❌ one global key=value set for every project |
 | Modules tab: cards, progress, editor | ✅ name + description in one sheet | ✅ name + description in one editor | ◐ create asks name only; description via separate prompt |
 | Module delete confirmation | ❌ immediate | ❌ immediate | ✅ confirms |
 | Labels tab + management (add/rename/recolor/delete) | ✅ managed in Project Settings; tab is display + "View on Board" | ✅ managed in Project Settings; tab adds progress bars | ✅ managed on Labels page |
@@ -313,8 +316,9 @@ binary on all three platforms, and the GUIs above simply don't expose them.
   search and menus" experimental overlay tinting; runtime-generated multi-size `.ico` app
   icon; Settings buttons that copy `claude mcp add` commands for Windows and WSL; PATH
   install toggle; honours the Windows Animations setting and High Contrast; notes editor
-  with its own 200-step undo/redo and plain-text paste; `AutomationId`s on nearly every
-  interactive element (not the Add Link dialog's fields) driving the WinApp UI tests.
+  with its own 200-step undo/redo and plain-text paste; per-project board display settings
+  (`boardPrefs` in `settings.json`); `AutomationId`s on nearly every interactive element
+  (not the Add Link dialog's fields) driving the WinApp UI tests.
 - **Linux:** compact mode under 1100px (panel replaces sidebar, Home stacks) for tiling
   compositors; Cairo-drawn 16px-grid UI icons with no icon-theme dependency (project
   symbols on a 256 grid from Phosphor paths); bundled Inter font registered process-only
