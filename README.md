@@ -1,13 +1,19 @@
-![](site/shared/icons/columns-light.png)
+<p align="center">
+  <img src="site/shared/icons/columns-light.png" alt="" width="96" height="96">
+</p>
 
-# OpenBoard
+<h1 align="center">OpenBoard</h1>
 
-**Plan. Organize. Execute.**  
-A small, native project manager for one person, on your Mac, with room for your AI agents.
+<p align="center"><b>Plan. Organize. Execute.</b><br>
+A small, native project manager for one person, on your Mac, with room for your AI agents.</p>
 
-[Download for Mac](https://github.com/igorsyrbu/openboard/releases/latest/download/OpenBoard.dmg) · [Build from source](#macos) · [Website](https://igorsyrbu.github.io/openboard/)
+<p align="center">
+  <a href="https://github.com/igorsyrbu/openboard/releases/latest/download/OpenBoard.dmg">Download for Mac</a> ·
+  <a href="#build-from-source">Build from source</a> ·
+  <a href="https://igorsyrbu.github.io/openboard/">Website</a>
+</p>
 
-![OpenBoard: a project's board in Kanban, with its modules and labels in the sidebar on a lavender theme.](site/shared/shots/readme-board.webp)
+<p align="center"><img src="site/shared/shots/readme-board.webp" alt="OpenBoard: a project's board in Kanban, with its modules and labels in the sidebar on a lavender theme." width="900"></p>
 
 No accounts, no cloud, no seats. Your data stays in one file on your Mac, and you can export it as
 JSON whenever you like.
