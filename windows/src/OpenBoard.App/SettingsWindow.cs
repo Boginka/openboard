@@ -51,7 +51,7 @@ public sealed class SettingsWindow : Window
         ExtendsContentIntoTitleBar = true;
         SystemBackdrop = new MicaBackdrop();
         AppIcon.Apply(this, Settings);
-        MatchMainWindow();
+        PlaceDefault();
 
         root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(48) });
         root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
@@ -87,6 +87,18 @@ public sealed class SettingsWindow : Window
                 e.Handled = true;
             }
         };
+        root.AddHandler(UIElement.KeyDownEvent, new KeyEventHandler((_, e) =>
+        {
+            if (e.Key != VirtualKey.Escape || e.Handled) return;
+            if (searchBox.Text.Length > 0)
+            {
+                searchBox.Text = "";
+                e.Handled = true;
+                return;
+            }
+            e.Handled = true;
+            Close();
+        }), true);
         navigation.PaneHeader = searchBox;
         highlightTimer.Tick += (_, _) =>
         {
@@ -142,7 +154,7 @@ public sealed class SettingsWindow : Window
         };
     }
 
-    public void MatchMainWindow() => WindowSizing.Match(this, shell);
+    public void PlaceDefault() => WindowSizing.PlaceSettings(this, shell);
 
     public void Reveal(SettingsTab tab, string? settingId = null)
     {
@@ -551,36 +563,30 @@ public sealed class SettingsWindow : Window
 
 internal static class WindowSizing
 {
-    private const int UsefulWidth = 980;
-    private const int UsefulHeight = 640;
+    // Match the Mac Settings window: 880×700 default, resizable.
+    private const int DefaultWidth = 880;
+    private const int DefaultHeight = 700;
 
-    public static void Match(Window window, Window owner)
+    public static void PlaceSettings(Window window, Window owner)
     {
         var source = owner.AppWindow;
         var target = window.AppWindow;
         var display = DisplayArea.GetFromWindowId(source.Id, DisplayAreaFallback.Nearest).WorkArea;
-        var ownerPresenter = source.Presenter as OverlappedPresenter;
-        var ownerFilled = ownerPresenter is { State: OverlappedPresenterState.Maximized }
-            || source.Presenter.Kind == AppWindowPresenterKind.FullScreen;
-        var scale = owner.Content is FrameworkElement { XamlRoot: { } root } ? root.RasterizationScale : 1;
-        var usefulWidth = Math.Max(1, (int)Math.Round(UsefulWidth * scale));
-        var usefulHeight = Math.Max(1, (int)Math.Round(UsefulHeight * scale));
-        var size = source.Size;
-        var tooSmall = size.Width < usefulWidth || size.Height < usefulHeight;
-        var disproportionate = size.Width * 10 < size.Height * 11 || size.Height * 5 < size.Width;
+        var scale = owner.Content is FrameworkElement { XamlRoot: { } root } ? root.RasterizationScale
+            : window.Content is FrameworkElement { XamlRoot: { } own } ? own.RasterizationScale
+            : 1;
+        var width = Math.Min(display.Width, Math.Max(1, (int)Math.Round(DefaultWidth * scale)));
+        var height = Math.Min(display.Height, Math.Max(1, (int)Math.Round(DefaultHeight * scale)));
 
-        if (target.Presenter is not OverlappedPresenter presenter) return;
-        if (ownerFilled || tooSmall || disproportionate)
+        if (target.Presenter is OverlappedPresenter presenter)
         {
-            presenter.Maximize();
-            return;
+            if (presenter.State != OverlappedPresenterState.Restored) presenter.Restore();
+            presenter.IsResizable = true;
+            presenter.IsMaximizable = true;
         }
 
-        if (presenter.State != OverlappedPresenterState.Restored) presenter.Restore();
-        var width = Math.Clamp(size.Width, usefulWidth, Math.Max(usefulWidth, display.Width));
-        var height = Math.Clamp(size.Height, usefulHeight, Math.Max(usefulHeight, display.Height));
-        var x = Math.Clamp(source.Position.X, display.X, display.X + Math.Max(0, display.Width - width));
-        var y = Math.Clamp(source.Position.Y, display.Y, display.Y + Math.Max(0, display.Height - height));
+        var x = display.X + Math.Max(0, (display.Width - width) / 2);
+        var y = display.Y + Math.Max(0, (display.Height - height) / 2);
         target.MoveAndResize(new RectInt32(x, y, width, height));
     }
 }

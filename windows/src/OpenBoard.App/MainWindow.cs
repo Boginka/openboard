@@ -632,7 +632,6 @@ public sealed class MainWindow : Window
             settingsWindow = new SettingsWindow(this);
             settingsWindow.Closed += (_, _) => settingsWindow = null;
         }
-        settingsWindow.MatchMainWindow();
         settingsWindow.Activate();
     }
 
