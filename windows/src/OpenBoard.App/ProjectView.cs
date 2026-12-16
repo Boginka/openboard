@@ -521,7 +521,7 @@ public sealed class ProjectView
         foreach (var label in Model.LabelsOf(task)) chips.Children.Add(Parts.LabelChip(label));
         if (task.AgentSession.Holds()) chips.Children.Add(Parts.AgentChip(task));
         var grid = Ui.Columns("auto,auto,auto,*,auto,auto",
-            Parts.PriorityIcon(task.Priority).Width(18).Margin(0, 0, 8, 0),
+            Parts.PriorityIcon(task.Priority, 14, task.Status == TaskStatus.Done).Width(18).Margin(0, 0, 8, 0),
             Parts.KindIcon(task.Kind, 14).Margin(0, 0, 10, 0),
             Ui.Text(Model.Identifier(task), 12, FontWeights.Medium, Ui.TextSecondary).Width(64),
             Ui.Row(8, Parts.StatusIcon(task.Status), Ui.Text(task.Title, 14, null, task.Status == TaskStatus.Done ? Ui.TextSecondary : Ui.TextPrimary)),
