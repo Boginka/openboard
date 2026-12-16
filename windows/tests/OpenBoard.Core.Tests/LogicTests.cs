@@ -195,6 +195,29 @@ public class BasicsTests
     }
 
     [Fact]
+    public void DoneDisplayDefaultsToExpandedAndStaysPerProject()
+    {
+        var settings = AppSettings.InMemory();
+        Assert.Equal(DoneDisplay.Expanded, settings.Choice(SettingKey.DoneDisplay, DoneDisplay.Hidden));
+        Assert.True(BoardSettings.IsKey(SettingKey.DoneDisplay));
+
+        settings.UseBoardProject("obd");
+        settings.Set(SettingKey.DoneDisplay, DoneDisplay.Collapsed);
+        Assert.Equal(DoneDisplay.Collapsed, settings.Choice(SettingKey.DoneDisplay, DoneDisplay.Expanded));
+
+        settings.UseBoardProject("other");
+        Assert.Equal(DoneDisplay.Expanded, settings.Choice(SettingKey.DoneDisplay, DoneDisplay.Collapsed));
+        settings.Set(SettingKey.DoneDisplay, DoneDisplay.Hidden);
+        Assert.Equal(DoneDisplay.Hidden, settings.Choice(SettingKey.DoneDisplay, DoneDisplay.Expanded));
+
+        settings.UseBoardProject("obd");
+        Assert.Equal(DoneDisplay.Collapsed, settings.Choice(SettingKey.DoneDisplay, DoneDisplay.Expanded));
+
+        Assert.Contains(SettingEntry.Matching("collapse"), entry => entry.Id == SettingKey.DoneDisplay);
+        Assert.Contains(SettingEntry.Matching("settled"), entry => entry.Id == SettingKey.DoneDisplay);
+    }
+
+    [Fact]
     public void IconsMapToFluentGlyphs()
     {
         Assert.Equal(ProjectIcons.Glyph("globe"), ProjectIcons.Glyph("globe.fill"));

@@ -398,6 +398,7 @@ public sealed class MainWindow : Window
             "|", task is not null && Model.CanMoveTask(task, -1),
             "|", Model.ShowsPageFrame,
             "|", Model.IsSidebarVisible,
+            "|", Settings.Choice(SettingKey.DoneDisplay, DoneDisplay.Expanded),
             "|", Ui.IsDark,
             "|", Ui.OverlayTint);
         if (sig == menuSignature) return;
