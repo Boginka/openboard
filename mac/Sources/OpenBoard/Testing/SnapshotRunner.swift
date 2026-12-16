@@ -47,6 +47,11 @@ enum SnapshotRunner {
             NSApp.terminate(nil)
             return
         }
+        if ProcessInfo.processInfo.environment["APP_SNAPSHOT_HISTORY"] == "1" {
+            await captureHistoryActor(model: model, window: window, output: output)
+            NSApp.terminate(nil)
+            return
+        }
 
         var pages = [SnapshotPage(name: "home", destination: .home)]
         if let project = model.projects.first {
@@ -860,6 +865,9 @@ enum SnapshotRunner {
         let shown = model.tasks.first { $0.title == "Added by an agent" }
         log("AGENT cli exit \(process.terminationStatus) -> app shows it: \(shown.map { "\(model.identifier(of: $0)) \($0.status)" } ?? "no")")
         guard let shown else { return }
+        let cliActor = model.history(of: shown).first?.actor ?? "-"
+        log("HISTORY cli actor -> \(cliActor)")
+        if cliActor != "cli" { failures += 1 }
 
         // An agent claims it from its own process; a second agent is refused; the app releases it.
         let claim = { (agent: String) -> Int32 in
@@ -1537,6 +1545,54 @@ enum SnapshotRunner {
         let cleaned = model.links(for: blocked.id).isEmpty && !model.isBlocked(blocked.id)
         if !cleaned { failures += 1 }
         log("LINKS blocked=true unblockedAfterDone=\(unblockedAfterDone) cleaned=\(cleaned)")
+    }
+
+    private static func captureHistoryActor(model: AppModel, window: NSWindow, output: URL) async {
+        guard let project = model.projects.first,
+              let task = model.tasks.first(where: { $0.projectId == project.id && $0.status == .doing })
+                ?? model.tasks.first(where: { $0.projectId == project.id })
+        else { return }
+        model.destination = .project(project.id)
+        model.projectTab = .workItems
+        try? await Task.sleep(for: .milliseconds(400))
+
+        let id = model.identifier(of: task)
+        // 1. App edit -> actor == ""
+        model.setPriority(.low, of: task)
+
+        // 2. CLI edit with custom OPENBOARD_ACTOR -> actor == "claude-code"
+        let cli = Bundle.main.bundleURL.appending(path: "Contents/Helpers/openboard")
+        func runCLI(_ args: [String], actor: String?) {
+            let process = Process()
+            process.executableURL = cli
+            process.arguments = ["--store", model.storePath] + args
+            var env = ProcessInfo.processInfo.environment
+            if let actor { env["OPENBOARD_ACTOR"] = actor } else { env.removeValue(forKey: "OPENBOARD_ACTOR") }
+            process.environment = env
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            try? process.run()
+            process.waitUntilExit()
+        }
+        runCLI(["edit", id, "--priority", "high"], actor: "claude-code")
+        runCLI(["edit", id, "--add-label", "Bug"], actor: nil)
+        try? await Task.sleep(for: .milliseconds(1600))
+
+        model.selectedTaskID = task.id
+        try? await Task.sleep(for: .milliseconds(500))
+
+        NotificationCenter.default.post(name: Notification.Name("OpenBoardTestSelectHistoryTab"), object: nil)
+        try? await Task.sleep(for: .milliseconds(400))
+        let actors = model.history(of: task).map { "\($0.field):\($0.actor.isEmpty ? "you" : $0.actor)" }
+        log("HISTORYACTOR entries=\(actors)")
+        if !actors.contains(where: { $0.hasSuffix(":claude-code") }) || !actors.contains(where: { $0.hasSuffix(":cli") }) {
+            failures += 1
+        }
+        for (mode, appearance) in modes {
+            NSApp.appearance = NSAppearance(named: appearance)
+            try? await Task.sleep(for: .milliseconds(700))
+            capture(window, to: output.appending(path: "history-\(mode).png"))
+        }
     }
 
     private static func firstInProgressTask(in model: AppModel) -> TaskItem? {
