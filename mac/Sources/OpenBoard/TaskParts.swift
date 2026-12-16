@@ -233,25 +233,18 @@ struct NewTaskField: View {
     let lane: Lane
     var cardStyle = true
     @ViewState private var title = ""
-    @FocusState private var isFocused: Bool
 
     var body: some View {
-        TextField("Task title", text: $title, axis: .vertical)
-            .textFieldStyle(.plain)
-            .font(.system(size: 13, weight: .medium))
-            .lineLimit(1...)
-            .focused($isFocused)
-            .onSubmit {
+        PlainTextField(
+            placeholder: "Task title", text: $title,
+            font: .systemFont(ofSize: 13, weight: .medium),
+            wraps: true, focusesOnAppear: true,
+            onSubmit: {
                 if model.addTask(titled: title, in: lane) { title = "" }
-                isFocused = true
-            }
-            .onExitCommand { close() }
-            .onChange(of: isFocused) { if !isFocused && title.isEmpty { close() } }
-            .task {
-                // The multiline editor needs to mount before it can take focus.
-                try? await Task.sleep(for: .milliseconds(40))
-                if !Task.isCancelled { isFocused = true }
-            }
+            },
+            onCancel: close,
+            onEndEditing: { if title.isEmpty { close() } }
+        )
             .padding(cardStyle ? 12 : 0)
             .background {
                 if cardStyle {
