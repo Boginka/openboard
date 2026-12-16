@@ -104,6 +104,8 @@ struct PaletteCommand: Identifiable {
             commands += [
                 PaletteCommand(id: "task-rename", title: "Rename \(id)", symbol: "pencil", shortcut: "⇧⌘R",
                                keywords: "title task") { $0.renamingTaskID = task.id },
+                PaletteCommand(id: "task-add-link", title: "Add Link to \(id)…", symbol: "link", shortcut: "⌘L",
+                               keywords: "blocks relates evidence dependency") { $0.taskAddingLink = task },
                 PaletteCommand(id: "task-done", title: "Mark \(id) as Done", symbol: "checkmark.circle", shortcut: "⌘↩",
                                keywords: "complete finish close") { $0.setStatus(.done, of: task) },
                 PaletteCommand(id: "task-pin", title: model.isPinned(.task, task.id, in: task.projectId)

@@ -332,6 +332,15 @@ impl ProjectStore {
         db::tasks_in_project(&self.connection(), &project_id)
     }
 
+    /// Returns a work item by id, active or archived, or `None` when absent.
+    pub fn task(&self, id: String) -> Result<Option<TaskItem>, CoreError> {
+        match db::task(&self.connection(), &id) {
+            Ok(task) => Ok(Some(task)),
+            Err(CoreError::NotFound { .. }) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Repository paths belong to this machine and are deliberately excluded from exports.
     pub fn project_repository(&self, project_id: String) -> Result<Option<String>, CoreError> {
         let connection = self.connection();
@@ -1809,11 +1818,16 @@ mod tests {
         assert_eq!(moved.status, TaskStatus::Done);
         assert!(moved.completed_at.is_some());
         assert_eq!(titles_in(&store, &done), ["Shipped", "A"]);
+        assert_eq!(store.task(a.id.clone()).unwrap().map(|task| task.id), Some(a.id.clone()));
+        assert_eq!(store.task("missing".into()).unwrap(), None);
 
-        let back = store.move_task(a.id, todo.id.clone(), 0).unwrap();
+        let back = store.move_task(a.id.clone(), todo.id.clone(), 0).unwrap();
         assert_eq!(back.status, TaskStatus::Todo);
         assert_eq!(back.completed_at, None);
         assert_eq!(titles_in(&store, &todo), ["A"]);
+
+        store.archive_task(a.id.clone()).unwrap();
+        assert!(store.task(a.id).unwrap().and_then(|task| task.archived_at).is_some());
     }
 
     #[test]

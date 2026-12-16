@@ -89,6 +89,12 @@ struct ContentView: View {
             NewTaskSheet(model: model, draft: draft)
         }
         .sheet(item: Binding(
+            get: { model.taskAddingLink.map(LinkedTask.init) },
+            set: { model.taskAddingLink = $0?.task }
+        )) { linked in
+            AddLinkSheet(model: model, task: linked.task)
+        }
+        .sheet(item: Binding(
             get: { model.projectBeingEdited.map(EditedProject.init) },
             set: { model.projectBeingEdited = $0?.project }
         )) { edited in
@@ -285,6 +291,11 @@ private struct SidebarMaterial: NSViewRepresentable {
 private struct EditedProject: Identifiable {
     let project: Project
     var id: String { project.id }
+}
+
+private struct LinkedTask: Identifiable {
+    let task: TaskItem
+    var id: String { task.id }
 }
 
 func isPresent<Value>(_ model: AppModel, _ keyPath: ReferenceWritableKeyPath<AppModel, Value?>) -> Binding<Bool> {

@@ -40,6 +40,19 @@ struct DueChip: View {
     }
 }
 
+struct BlockedChip: View {
+    var body: some View {
+        Chip {
+            Image(systemName: "exclamationmark.octagon.fill")
+                .foregroundStyle(.red)
+            Text("Blocked")
+                .foregroundStyle(.red)
+        }
+        .help("Blocked by an unfinished work item")
+        .accessibilityLabel("Blocked by an unfinished work item")
+    }
+}
+
 /// A board card: id, title, then a row of property chips. Which properties show is a display setting.
 struct TaskCard: View {
     let task: TaskItem
@@ -47,6 +60,7 @@ struct TaskCard: View {
     let labels: [TaskLabel]
     var module: Module?
     let isSelected: Bool
+    var isBlocked = false
     /// In-place rename: the card shows a text field while `isRenaming`; a click on the title calls
     /// `onTitleClick`, and the field reports the new title (or `nil` for Escape) to `onRename`.
     var isRenaming = false
@@ -78,7 +92,8 @@ struct TaskCard: View {
     }
 
     private var hasProperties: Bool {
-        priorityShown
+        isBlocked
+            || priorityShown
             || (showsDueDate && task.dueDate != nil)
             || (showsLabels && !labels.isEmpty)
             || (showsModule && module != nil)
@@ -112,6 +127,9 @@ struct TaskCard: View {
             }
             if hasProperties {
                 FlowLayout(spacing: 4) {
+                    if isBlocked {
+                        BlockedChip()
+                    }
                     if priorityShown {
                         Chip { PriorityIcon(priority: task.priority) }
                     }
@@ -217,6 +235,9 @@ struct TaskMenu: View {
         Button("Copy ID") {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(model.identifier(of: task), forType: .string)
+        }
+        Button("Add Link…") {
+            model.taskAddingLink = task
         }
         Divider()
         if task.agentSession.holds {

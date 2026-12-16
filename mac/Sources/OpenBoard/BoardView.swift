@@ -419,6 +419,7 @@ private struct BoardCard: View, @MainActor Equatable {
             labels: model.labels(of: task),
             module: model.module(of: task),
             isSelected: model.selectedTaskID == task.id,
+            isBlocked: model.isBlocked(task.id),
             isRenaming: model.renamingTaskID == task.id,
             onTitleClick: { model.clickTitle(of: task) },
             onRename: { title in

@@ -168,8 +168,8 @@ Headline gaps:
 
 | Feature | macOS | Windows | Linux |
 |---|---|---|---|
-| Internal links blocks/relates/evidence in GUI | ❌ no link UI at all (history icon only) | ✅ Add Link dialog (Ctrl+L), badges, open target, launch http evidence, remove | ❌ CLI (`link`/`unlink`) |
-| Blocked chip on board (unfinished blocker) | ❌ | ✅ board cards only | ❌ |
+| Internal links blocks/relates/evidence in GUI | ✅ Add Link sheet (⌘L), Links section, badges, open target, http evidence, remove | ✅ Add Link dialog (Ctrl+L), badges, open target, launch http evidence, remove | ❌ CLI (`link`/`unlink`) |
+| Blocked chip on board (unfinished blocker) | ✅ board cards only | ✅ board cards only | ❌ |
 | Outside (connector) links shown on a task | ✅ read-only chips; click opens URL (disabled without one), copy ID/URL | ❌ | ❌ CLI (`connections`) |
 | Outside links create/disconnect in GUI | ❌ CLI/connector only | ❌ CLI only | ❌ CLI only |
 | Commit ID set/view/unlink in GUI | ✅ field with resolve, unlink, copy full hash; Show/Hide Commit Date ⌥⌘D | ❌ C# model drops the fields; stored commits silently preserved | ❌ GUI; values preserved untouched through edits / CLI |
@@ -256,8 +256,7 @@ binary on all three platforms, and the GUIs above simply don't expose them.
 - **Store methods present on bridges but unused by GUIs** (non-test call sites):
   - all three: the cycle methods; `search_tasks` (tasks-only search); `create_project` (GUIs use
     `create_project_from`; macOS calls it only in seed data).
-  - macOS: item links (`item_links`, `create_item_link`, `delete_item_link`,
-    `blocked_task_ids`), `set_outside_state`, `disconnect_task`, `outside_link`,
+  - macOS: `set_outside_state`, `disconnect_task`, `outside_link`,
     `connector_state`, `set_connector_state`; `connect_task` only in connector checks.
   - Windows, not wrapped in C# (10 of the 65 FFI methods): `save_project_settings`
     (atomic; also the only FFI path that can set a repository), `update_task_from`
