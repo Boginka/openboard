@@ -45,10 +45,19 @@ public sealed class ProjectView
         return true;
     }
 
+    private int headerTier;
+
     public ProjectView(MainWindow shell)
     {
         this.shell = shell;
         board = new BoardView(shell);
+        header.SizeChanged += (_, e) =>
+        {
+            var tier = HeaderTier(e.NewSize.Width);
+            if (tier == headerTier) return;
+            headerTier = tier;
+            if (Model.SelectedProject is { } current && openFilter is null) RenderHeader(current);
+        };
         scroll.SizeChanged += (_, e) =>
         {
             if (Model.ProjectTab == ProjectTab.Overview && scroll.Content is FrameworkElement overview)
@@ -107,19 +116,35 @@ public sealed class ProjectView
     }
 
 
+    private static int HeaderTier(double width) => width <= 0 ? 0 : width < 480 ? 3 : width < 680 ? 2 : width < 880 ? 1 : 0;
+
     private void RenderHeader(Project project)
     {
         header.Children.Clear();
         header.ColumnDefinitions.Clear();
+        header.RowDefinitions.Clear();
+        var tab = Model.ProjectTab;
+        var tier = header.ActualWidth > 0 ? HeaderTier(header.ActualWidth) : headerTier;
+        var compact = tier >= 1;
+        var iconAdd = tier >= 2;
+        var twoRow = tier >= 3 && tab == ProjectTab.WorkItems;
+
+        header.Padding = new Thickness(twoRow ? 14 : compact ? 16 : 24, 12, twoRow ? 12 : 16, 12);
         header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        var tab = Model.ProjectTab;
-        var crumbs = Ui.Row(10,
-            Parts.ProjectIcon(project, 18),
-            Ui.Text(project.Name, 20, FontWeights.SemiBold).Id("project-title"),
-            Ui.Icon("", 10, Ui.TextTertiary),
-            Ui.Text(tab.Title(), 14, null, Ui.TextSecondary).Id("project-tab-title"));
+        header.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        if (twoRow) header.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+        var projectTitle = Ui.Text(project.Name, 20, FontWeights.SemiBold).Id("project-title").Margin(0, 0, 8, 0);
+        projectTitle.TextTrimming = TextTrimming.CharacterEllipsis;
+        projectTitle.MaxLines = 1;
+        var crumbs = Ui.Columns("auto,*,auto,auto",
+            Parts.ProjectIcon(project, 18).Margin(0, 0, 8, 0),
+            projectTitle,
+            compact ? null : Ui.Icon("", 10, Ui.TextTertiary).Margin(0, 0, 8, 0),
+            compact ? null : Ui.Text(tab.Title(), 14, null, Ui.TextSecondary).Id("project-tab-title"));
         crumbs.VerticalAlignment = VerticalAlignment.Center;
+        crumbs.Margin = new Thickness(0, 0, 10, 0);
         if (tab == ProjectTab.WorkItems && Model.ModuleFilter is { } moduleId && Model.Modules.FirstOrDefault(module => module.Id == moduleId) is { } scoped)
         {
             var clear = new Button
@@ -130,11 +155,16 @@ public sealed class ProjectView
                 BorderBrush = Ui.Transparent,
             }.Tip("Show all work items").Id("scope-clear");
             clear.Click += (_, _) => Model.ModuleFilter = null;
-            crumbs.Children.Add(Parts.Chip(Ui.Icon("", 11, Ui.TextSecondary), scoped.Name).Id("scope-chip"));
-            crumbs.Children.Add(clear);
+            var scopeRow = Ui.Row(6, crumbs, Parts.Chip(Ui.Icon("", 11, Ui.TextSecondary), scoped.Name).Id("scope-chip"), clear);
+            scopeRow.VerticalAlignment = VerticalAlignment.Center;
+            header.Children.Add(scopeRow);
         }
-        header.Children.Add(crumbs);
-        var actions = Ui.Row(8);
+        else
+        {
+            header.Children.Add(crumbs);
+        }
+
+        var actions = Ui.Row(compact ? 6 : 8);
         actions.VerticalAlignment = VerticalAlignment.Center;
         switch (tab)
         {
@@ -142,12 +172,37 @@ public sealed class ProjectView
                 actions.Children.Add(Ui.Button("Edit Project…", () => Model.ProjectBeingEdited = project, glyph: "").Id("overview-edit-project"));
                 break;
             case ProjectTab.WorkItems:
-                actions.Children.Add(LayoutMenu());
+                var addButton = iconAdd
+                    ? new Button
+                    {
+                        Content = Ui.Icon("", 14),
+                        Style = (Style)Application.Current.Resources["AccentButtonStyle"],
+                        Padding = new Thickness(10, 6, 10, 6),
+                    }
+                    : Ui.Button("Add work item", () => Model.BeginNewTask(), accent: true, glyph: "");
+                if (iconAdd) addButton.Click += (_, _) => Model.BeginNewTask();
+                addButton.Tip("Add work item (Ctrl+N)").Id("add-work-item", "Add work item");
+
+                if (twoRow)
+                {
+                    Grid.SetColumn(addButton, 1);
+                    header.Children.Add(addButton);
+                    actions.Children.Add(LayoutMenu(compact: true));
+                    actions.Children.Add(FilterControls());
+                    if (SettledDoneButton() is { } settledTwoRow) actions.Children.Add(settledTwoRow);
+                    actions.Children.Add(DisplayMenu(compact: true));
+                    actions.Margin = new Thickness(0, 8, 0, 0);
+                    Grid.SetRow(actions, 1);
+                    Grid.SetColumnSpan(actions, 2);
+                    header.Children.Add(actions);
+                    return;
+                }
+
+                actions.Children.Add(LayoutMenu(compact));
                 actions.Children.Add(FilterControls());
                 if (SettledDoneButton() is { } settled) actions.Children.Add(settled);
-                actions.Children.Add(DisplayMenu());
-                actions.Children.Add(Ui.Button("Add work item", () => Model.BeginNewTask(), accent: true, glyph: "")
-                    .Tip("Add work item (Ctrl+N)").Id("add-work-item"));
+                actions.Children.Add(DisplayMenu(compact));
+                actions.Children.Add(addButton);
                 break;
             case ProjectTab.Modules:
                 actions.Children.Add(Ui.Button("New Module", () => Model.IsCreatingModule = true, accent: true, glyph: "").Id("modules-new"));
@@ -160,10 +215,13 @@ public sealed class ProjectView
         header.Children.Add(actions);
     }
 
-    private FrameworkElement LayoutMenu()
+    private FrameworkElement LayoutMenu(bool compact = false)
     {
         var layout = Settings.Choice(SettingKey.WorkLayout, WorkLayout.Kanban);
-        var button = new DropDownButton { Content = Ui.Row(8, Ui.Icon(layout.Glyph(), 14), Ui.Text(layout.Title())) }.Tip("Layout").Id("layout-menu");
+        var content = compact
+            ? (UIElement)Ui.Icon(layout.Glyph(), 14)
+            : Ui.Row(8, Ui.Icon(layout.Glyph(), 14), Ui.Text(layout.Title()));
+        var button = new DropDownButton { Content = content }.Tip("Layout").Id("layout-menu");
         button.Flyout = Ui.Menu(
             Ui.Radio("Kanban", "layout", layout == WorkLayout.Kanban, () => Settings.Set(SettingKey.WorkLayout, WorkLayout.Kanban)),
             Ui.Radio("List", "layout", layout == WorkLayout.List, () => Settings.Set(SettingKey.WorkLayout, WorkLayout.List)));
@@ -445,9 +503,12 @@ public sealed class ProjectView
         return button;
     }
 
-    private FrameworkElement DisplayMenu()
+    private FrameworkElement DisplayMenu(bool compact = false)
     {
-        var button = new DropDownButton { Content = Ui.Row(8, Ui.Icon("", 14), Ui.Text("Display")) }.Tip("Display options").Id("display-menu");
+        var content = compact
+            ? (UIElement)Ui.Icon("", 14)
+            : Ui.Row(8, Ui.Icon("", 14), Ui.Text("Display"));
+        var button = new DropDownButton { Content = content }.Tip("Display options").Id("display-menu");
         var density = Settings.Choice(SettingKey.Density, CardDensity.Comfortable);
         var doneDisplay = Settings.Choice(SettingKey.DoneDisplay, DoneDisplay.Expanded);
         var doneWindow = Settings.Choice(SettingKey.DoneWindow, DoneWindow.Month);

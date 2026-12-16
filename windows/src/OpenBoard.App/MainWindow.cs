@@ -170,7 +170,7 @@ public sealed class MainWindow : Window
         Grid.SetColumn(menuBar, 2);
         titleBar.Children.Add(menuBar);
         Grid.SetColumn(search, 3);
-        search.HorizontalAlignment = HorizontalAlignment.Center;
+        search.HorizontalAlignment = HorizontalAlignment.Stretch;
         titleBar.Children.Add(search);
         Root.Children.Add(titleBar);
         SetTitleBar(titleBar);
