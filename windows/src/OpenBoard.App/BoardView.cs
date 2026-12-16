@@ -955,7 +955,12 @@ public sealed class BoardView
 
     private FrameworkElement NewTaskField(Lane lane)
     {
-        var box = new TextBox { PlaceholderText = "Task title", AcceptsReturn = false }.Id($"new-task-field-{lane.Name}");
+        var box = new TextBox
+        {
+            PlaceholderText = "Task title",
+            AcceptsReturn = false,
+            TextWrapping = TextWrapping.Wrap,
+        }.Id($"new-task-field-{lane.Name}");
         var finished = false;
         inlineDraft = (lane, box, () => finished = true);
         box.KeyDown += (_, e) =>
