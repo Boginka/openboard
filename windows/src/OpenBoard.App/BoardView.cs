@@ -23,6 +23,7 @@ public sealed class BoardView
     private const double AddLaneWidth = 36;
     private const double EdgeZone = 64;
     private const double EdgeStep = 22;
+    private const string NewTaskTooltip = "New task · Shift-click for details";
 
     private readonly MainWindow shell;
     private readonly Grid root = new() { Background = Ui.Solid(Microsoft.UI.Colors.Transparent) };
@@ -52,6 +53,7 @@ public sealed class BoardView
         Priority? PriorityValue,
         string? DotHex);
     private bool addingLane;
+    private (Lane Lane, TextBox Box, Action MarkFinished)? inlineDraft;
     private Drag? drag;
     private readonly FrameAnimation landing = new();
     private readonly FrameAnimation doneMotion = new();
@@ -177,6 +179,7 @@ public sealed class BoardView
             swimlaneCells.Clear();
             swimlaneHeaderColumns.Clear();
             swimlaneVerticalScroll = null;
+            inlineDraft = null;
             lanesPanel.Children.Clear();
             var columns = Columns;
             var width = LaneWidth(columns);
@@ -434,9 +437,10 @@ public sealed class BoardView
                 HorizontalAlignment = HorizontalAlignment.Stretch,
                 HorizontalContentAlignment = HorizontalAlignment.Left,
                 Padding = new Thickness(6, 4, 6, 4),
+                AllowFocusOnInteraction = false,
                 Tag = "add",
-            }.Id($"lane-new-task-{lane.Name}", $"New task in {lane.Name}");
-            add.Click += (_, _) => Model.AddingTaskInLaneId = lane.Id;
+            }.Id($"lane-new-task-{lane.Name}", $"New task in {lane.Name}").Tip(NewTaskTooltip);
+            add.Click += (_, _) => ActivateLaneAdd(lane);
             items.Children.Add(add);
         }
         if (hidden > 0)
@@ -786,7 +790,9 @@ public sealed class BoardView
             Padding = new Thickness(6, 0, 6, 0),
             Child = Ui.Text(count.ToString(CultureInfo.InvariantCulture), 11, FontWeights.SemiBold, Ui.TextSecondary).Center(),
         };
-        var add = Ui.IconButton("", $"Add a task to {lane.Name}", () => Model.AddingTaskInLaneId = lane.Id, 12);
+        var add = Ui.IconButton("", $"Add a task to {lane.Name}", () => ActivateLaneAdd(lane), 12)
+            .Tip(NewTaskTooltip);
+        add.AllowFocusOnInteraction = false;
         var more = Ui.IconButton("", "Lane options", () => { }, 12);
         if (!preview)
         {
@@ -855,6 +861,8 @@ public sealed class BoardView
     private MenuFlyout BuildLaneMenu(Lane lane)
     {
         var menu = Ui.Menu();
+        menu.Items.Add(Ui.Item("New task with details…", () => ActivateLaneAdd(lane, openDetails: true), "", "lane-new-task-details"));
+        menu.Items.Add(Ui.Separator());
         if (lane.Status == TaskStatus.Done)
         {
             var collapsed = DoneMode == DoneDisplay.Collapsed;
@@ -924,10 +932,32 @@ public sealed class BoardView
         return button;
     }
 
+    private void FlushInlineDraft()
+    {
+        if (inlineDraft is not { } draft) return;
+        inlineDraft = null;
+        draft.MarkFinished();
+        var title = draft.Box.Text.Trim();
+        if (title.Length > 0) Model.AddTask(title, draft.Lane);
+    }
+
+    private void ActivateLaneAdd(Lane lane, bool? openDetails = null)
+    {
+        var wantsDetails = openDetails ?? MainWindow.ShiftIsDown();
+        if (!wantsDetails && inlineDraft is { } current && current.Lane.Id == lane.Id)
+        {
+            current.Box.Focus(FocusState.Programmatic);
+            return;
+        }
+        FlushInlineDraft();
+        Model.BeginTaskFromLane(lane, wantsDetails);
+    }
+
     private FrameworkElement NewTaskField(Lane lane)
     {
         var box = new TextBox { PlaceholderText = "Task title", AcceptsReturn = false }.Id($"new-task-field-{lane.Name}");
         var finished = false;
+        inlineDraft = (lane, box, () => finished = true);
         box.KeyDown += (_, e) =>
         {
             if (e.Key == VirtualKey.Enter)
@@ -937,16 +967,19 @@ public sealed class BoardView
                 if (title.Length == 0)
                 {
                     finished = true;
+                    inlineDraft = null;
                     Model.AddingTaskInLaneId = null;
                     return;
                 }
                 finished = true;
+                inlineDraft = null;
                 Model.AddTask(title, lane);
             }
             if (e.Key == VirtualKey.Escape)
             {
                 e.Handled = true;
                 finished = true;
+                inlineDraft = null;
                 Model.AddingTaskInLaneId = null;
             }
         };
@@ -954,11 +987,16 @@ public sealed class BoardView
         {
             if (finished || rendering || box.XamlRoot is null) return;
             finished = true;
+            inlineDraft = null;
             var title = box.Text.Trim();
             if (title.Length > 0) Model.AddTask(title, lane);
             Model.AddingTaskInLaneId = null;
         };
         box.Loaded += (_, _) => box.Focus(FocusState.Programmatic);
+        box.Unloaded += (_, _) =>
+        {
+            if (inlineDraft?.Box == box) inlineDraft = null;
+        };
         return box;
     }
 

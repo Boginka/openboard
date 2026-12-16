@@ -1025,11 +1025,28 @@ public sealed class AppModel : INotifyPropertyChanged
             return;
         }
         var projectLanes = LanesFor(projectId);
-        var target = lane ?? projectLanes.FirstOrDefault(item => item.Status == TaskStatus.Todo) ?? projectLanes.FirstOrDefault();
+        var target = (lane is not null ? projectLanes.FirstOrDefault(item => item.Id == lane.Id) : null)
+            ?? projectLanes.FirstOrDefault(item => item.Status == TaskStatus.Todo)
+            ?? projectLanes.FirstOrDefault();
         if (target is null) return;
+        AddingTaskInLaneId = null;
         var draft = new TaskDraft { ProjectId = projectId, LaneId = target.Id };
-        if (projectId == SelectedProject?.Id) draft.ModuleId = ModuleFilter;
+        if (projectId == SelectedProject?.Id && ModuleFilter is { } moduleId && Modules.Any(module => module.Id == moduleId))
+        {
+            draft.ModuleId = moduleId;
+        }
         TaskDraft = draft;
+    }
+
+    public void BeginTaskFromLane(Lane lane, bool openDetails)
+    {
+        if (openDetails)
+        {
+            if (TaskDraft is { EditingTaskId: null } existing && existing.LaneId == lane.Id) return;
+            BeginNewTask(lane);
+            return;
+        }
+        AddingTaskInLaneId = lane.Id;
     }
 
     public bool Create(TaskDraft draft)
