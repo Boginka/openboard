@@ -531,6 +531,7 @@ impl ProjectStore {
             project_id,
             name,
             description: description.trim().to_string(),
+            archived: false,
         };
         db::upsert_module(&connection, &module)?;
         Ok(module)
@@ -539,11 +540,26 @@ impl ProjectStore {
     /// Saves a module's name and description.
     pub fn update_module(&self, module: Module) -> Result<Module, CoreError> {
         let name = required_text(&module.name, "Module name")?;
-        let connection = self.connection();
-        let updated =
-            Module { name, description: module.description.trim().to_string(), ..db::module(&connection, &module.id)? };
-        db::upsert_module(&connection, &updated)?;
+        let mut connection = self.connection();
+        let transaction = db::write(&mut connection)?;
+        let updated = Module {
+            name,
+            description: module.description.trim().to_string(),
+            ..db::module(&transaction, &module.id)?
+        };
+        db::upsert_module(&transaction, &updated)?;
+        transaction.commit()?;
         Ok(updated)
+    }
+
+    /// Archives or unarchives the module without changing its task assignments or pins.
+    pub fn set_module_archived(&self, id: String, archived: bool) -> Result<Module, CoreError> {
+        let mut connection = self.connection();
+        let transaction = db::write(&mut connection)?;
+        let module = Module { archived, ..db::module(&transaction, &id)? };
+        db::upsert_module(&transaction, &module)?;
+        transaction.commit()?;
+        Ok(module)
     }
 
     /// Deletes the module; its tasks stay and leave the module.
@@ -2270,6 +2286,24 @@ mod tests {
         store.delete_module(launch.id).unwrap();
         let kept = store.tasks(website.id).unwrap().remove(0);
         assert_eq!((kept.cycle_id, kept.module_id, kept.kind), (None, None, TaskKind::Feature));
+    }
+
+    #[test]
+    fn archiving_a_module_keeps_its_tasks_and_pin() {
+        let store = store();
+        let project = store.create_project("Website".into()).unwrap();
+        let module = store.create_module(project.id.clone(), "Launch".into(), String::new()).unwrap();
+        let task = store.create_task(lane(&store, &project, TaskStatus::Todo).id, "Ship".into(), true).unwrap();
+        store.update_task(TaskItem { module_id: Some(module.id.clone()), ..task }).unwrap();
+        let pin = store.pin_item(PinKind::Module, module.id.clone()).unwrap();
+
+        assert!(!module.archived);
+        assert!(store.set_module_archived(module.id.clone(), true).unwrap().archived);
+        let renamed = store.update_module(Module { name: "Release".into(), ..module.clone() }).unwrap();
+        assert!(renamed.archived);
+        assert!(!store.set_module_archived(module.id.clone(), false).unwrap().archived);
+        assert_eq!(store.tasks(project.id.clone()).unwrap()[0].module_id, Some(module.id));
+        assert_eq!(store.pins(project.id).unwrap(), vec![pin]);
     }
 
     #[test]

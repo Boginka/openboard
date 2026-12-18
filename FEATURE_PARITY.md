@@ -23,14 +23,14 @@ in any app; every ❌ below is an absent feature, not a broken one.
 
 ## Summary
 
-Counts generated mechanically from the tables below (120 feature rows; a cell's first
+Counts generated mechanically from the tables below (122 feature rows; a cell's first
 symbol decides it, so "❌ GUI · ✅ CLI" counts as ❌).
 
 | Platform | ✅ Full | ◐ Partial | ❌ Missing in GUI | Rows |
 |---|---|---|---|---|
-| macOS | 98 | 11 | 13 | 122 |
-| Windows | 79 | 25 | 18 | 122 |
-| Linux | 28 | 49 | 43 | 120 |
+| macOS | 99 | 11 | 13 | 123 |
+| Windows | 79 | 25 | 19 | 123 |
+| Linux | 28 | 49 | 46 | 123 |
 
 Headline gaps:
 
@@ -153,6 +153,7 @@ Headline gaps:
 | Display menu: card fields, backlog, density, done window | ✅ | ✅ (+ swimlanes here, not in Settings) | ✅ (+ card glass/solid; no swimlanes anywhere) |
 | Board display settings per project | ❌ one global UserDefaults set for every project | ✅ layout, backlog, density, swimlanes, done window, card fields, and card style under `boardPrefs` in `settings.json`; a project with none starts from the previous global value | ❌ one global key=value set for every project |
 | Modules tab: cards, progress, editor | ✅ name + description in one sheet | ✅ name + description in one editor | ◐ create asks name only; description via separate prompt |
+| Archive and unarchive modules | ✅ Archived section on Modules; archived modules and their pins are hidden from the sidebar | ❌ | ❌ |
 | Module delete confirmation | ❌ immediate | ❌ immediate | ✅ confirms |
 | Labels tab + management (add/rename/recolor/delete) | ✅ managed in Project Settings; tab is display + "View on Board" | ✅ managed in Project Settings; tab adds progress bars | ✅ managed on Labels page |
 | Pin task/module to sidebar + reorder pins | ✅ drag reorder | ✅ native drag + Move up/down | ◐ Move up/down via context menu only |
@@ -284,7 +285,7 @@ binary on all three platforms, and the GUIs above simply don't expose them.
 
 `windows/PARITY.md` is materially stale. Claims found wrong in the current code:
 
-1. Export format is **v13** (`transfer.rs`), not v9. Older versions still import.
+1. Export format is **v14** (`transfer.rs`). Older versions still import.
 2. Default window size is **1320×840 scaled** to the display (min 800×560); PARITY gives only the macOS 1280×800 and implies Windows matches.
 3. There is **no F11/fullscreen toggle** (PARITY §2.4 Windows column); the app only reacts if the presenter is already fullscreen.
 4. Store errors surface as a closable **InfoBar**, not a ContentDialog (§2.10 wrong).
