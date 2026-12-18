@@ -21,6 +21,7 @@ public sealed class SearchPalette
     private readonly TextBlock titleSearchPrompt = Ui.Text("Search or run a command", 13);
     private readonly TextBlock titleSearchShortcut = Ui.Text("Ctrl+K", 12).Margin(16, 0, 0, 0);
     private readonly Grid layer = new() { Visibility = Visibility.Collapsed };
+    private readonly Border scrim = new() { Background = Ui.Smoke };
     private readonly Border panel = new();
     private readonly FontIcon searchIcon = Ui.Icon("", 16).Margin(4, 0, 6, 0);
     private readonly List<TextBlock> footerHints = new();
@@ -34,6 +35,7 @@ public sealed class SearchPalette
     private bool actionsFirst;
     private bool shown;
     private bool attached;
+    private int transitionToken;
     private Control? previousFocus;
 
     private AppModel Model => shell.Model;
@@ -100,7 +102,6 @@ public sealed class SearchPalette
         panel.Translation = new System.Numerics.Vector3(0, 0, 48);
         panel.Id("search-palette", "Search and commands");
 
-        var scrim = new Border { Background = Ui.Smoke };
         scrim.Tapped += (_, _) => Close();
         layer.Children.Add(scrim);
         layer.Children.Add(panel);
@@ -156,7 +157,7 @@ public sealed class SearchPalette
         }
         if (Model.IsSearching == shown) return;
         shown = Model.IsSearching;
-        layer.Visibility = shown ? Visibility.Visible : Visibility.Collapsed;
+        var token = ++transitionToken;
         if (!shown)
         {
             if (Model.OpenPresentation is null)
@@ -165,8 +166,13 @@ public sealed class SearchPalette
                     titleBarButton.Focus(FocusState.Programmatic);
             }
             previousFocus = null;
+            Motion.OverlayOut(panel, scrim, () =>
+            {
+                if (!shown && token == transitionToken) layer.Visibility = Visibility.Collapsed;
+            });
             return;
         }
+        layer.Visibility = Visibility.Visible;
         previousFocus = FocusManager.GetFocusedElement(layer.XamlRoot) as Control;
         ResizePanel(layer.ActualWidth, layer.ActualHeight);
         searchIcon.Foreground = Ui.TextSecondary;
@@ -179,7 +185,7 @@ public sealed class SearchPalette
         Refresh();
         field.Focus(FocusState.Programmatic);
         field.SelectAll();
-        Motion.Reveal(panel, y: -6, milliseconds: 110);
+        Motion.OverlayIn(panel, scrim);
     }
 
     private void Close() => Model.IsSearching = false;

@@ -249,6 +249,11 @@ public sealed class TaskPanel
         return cachedHistory;
     }
 
+    public void FlushPending()
+    {
+        if (taskId is not null) SaveText();
+    }
+
     public void Render()
     {
         if (!Model.ShowsInspector || Model.SelectedTask is not { } task)
