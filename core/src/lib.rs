@@ -8,6 +8,7 @@ pub mod connector;
 mod db;
 mod discard;
 mod error;
+mod external_import;
 mod feed;
 pub mod ffi;
 mod git;

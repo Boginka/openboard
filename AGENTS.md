@@ -74,6 +74,7 @@ openboard export [FILE] [--project WEB]             all data, or one project, as
                                                     (printed when there is no FILE)
 openboard import FILE [--replace --yes]             add an export file's items (same ids are
                                                     overwritten); --replace deletes everything first
+openboard import-file WEB export.csv                import Jira CSV, Linear CSV, or GitHub gh JSON offline
 openboard changes [--since SEQ] [--follow] [--skip-device ID] [--connector NAME]
                                                     every change after SEQ, one JSON line each
                                                     (--follow keeps printing new ones; leave out
