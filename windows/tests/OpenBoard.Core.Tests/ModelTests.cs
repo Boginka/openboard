@@ -191,6 +191,33 @@ public class ModelTests
     }
 
     [Fact]
+    public void LocalTaskPatchesMatchStoreAfterReload()
+    {
+        using var temp = new TempStore(seeded: true);
+        var model = temp.Model();
+        model.Destination = Destination.Project(model.Projects[0].Id);
+        var todo = model.BoardLanes.First(lane => lane.Status == TaskStatus.Todo);
+        var done = model.BoardLanes.First(lane => lane.Status == TaskStatus.Done);
+        var bug = model.Labels.First(label => label.Name == "Bug");
+
+        Assert.True(model.AddTask("Blocker", todo));
+        Assert.True(model.AddTask("Dependent", todo));
+        var blocker = model.TasksIn(todo).Single(t => t.Title == "Blocker");
+        var dependent = model.TasksIn(todo).Single(t => t.Title == "Dependent");
+        Assert.True(model.CreateItemLink(blocker.Id, LinkKind.Blocks, dependent.Id, null));
+        Assert.True(model.IsBlocked(dependent.Id));
+
+        model.ToggleLabel(bug, dependent);
+        Assert.Contains(bug.Id, model.Tasks.Single(t => t.Id == dependent.Id).LabelIds);
+
+        model.MoveTask(blocker.Id, done, 0);
+        Assert.False(model.IsBlocked(dependent.Id));
+        var beforeReloadOrder = model.TasksIn(done).Select(t => t.Id).ToList();
+        model.ReloadTasks();
+        Assert.Equal(beforeReloadOrder, model.TasksIn(done).Select(t => t.Id).ToList());
+    }
+
+    [Fact]
     public void DeletingALaneMovesItsTasksLeft()
     {
         using var temp = new TempStore(seeded: true);
