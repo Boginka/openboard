@@ -35,6 +35,7 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
     add_outside_links,
     add_connector_state,
     ensure_task_agent,
+    ensure_added_columns,
 ];
 
 pub(crate) const DEFAULT_LANES: [(&str, TaskStatus); 4] = [
@@ -163,16 +164,20 @@ fn add_lanes(conn: &Connection) -> Result<(), CoreError> {
     Ok(())
 }
 
+fn add_project_key_columns(conn: &Connection) -> Result<(), CoreError> {
+    add_column(conn, "project", "key", "TEXT NOT NULL DEFAULT ''")?;
+    add_column(conn, "project", "icon", "TEXT NOT NULL DEFAULT ''")?;
+    add_column(conn, "project", "color", "TEXT NOT NULL DEFAULT ''")?;
+    add_column(conn, "project", "next_number", "INTEGER NOT NULL DEFAULT 1")
+}
+
 /// Adds project keys, icons, colors, per-project task numbers, labels, and the five
 /// priorities. The task table is rebuilt once more, this time without CHECK constraints on enums:
 /// Rust already rejects unknown values, and future enum cases then need no table rebuild.
 fn add_keys_numbers_and_labels(conn: &Connection) -> Result<(), CoreError> {
+    add_project_key_columns(conn)?;
     conn.execute_batch(
         r"
-        ALTER TABLE project ADD COLUMN key TEXT NOT NULL DEFAULT '';
-        ALTER TABLE project ADD COLUMN icon TEXT NOT NULL DEFAULT '';
-        ALTER TABLE project ADD COLUMN color TEXT NOT NULL DEFAULT '';
-        ALTER TABLE project ADD COLUMN next_number INTEGER NOT NULL DEFAULT 1;
         CREATE TABLE label (
             id          TEXT PRIMARY KEY,
             project_id  TEXT NOT NULL REFERENCES project(id) ON DELETE CASCADE,
@@ -235,6 +240,12 @@ fn add_keys_numbers_and_labels(conn: &Connection) -> Result<(), CoreError> {
     Ok(())
 }
 
+fn add_task_planning_columns(conn: &Connection) -> Result<(), CoreError> {
+    add_column(conn, "task", "kind", "TEXT NOT NULL DEFAULT 'task'")?;
+    add_column(conn, "task", "cycle_id", "TEXT REFERENCES cycle(id) ON DELETE SET NULL")?;
+    add_column(conn, "task", "module_id", "TEXT REFERENCES module(id) ON DELETE SET NULL")
+}
+
 fn add_kinds_cycles_and_modules(conn: &Connection) -> Result<(), CoreError> {
     conn.execute_batch(
         r"
@@ -255,26 +266,18 @@ fn add_kinds_cycles_and_modules(conn: &Connection) -> Result<(), CoreError> {
             sort_order   INTEGER NOT NULL
         );
         CREATE INDEX module_by_project ON module (project_id, sort_order);
-        ALTER TABLE task ADD COLUMN kind TEXT NOT NULL DEFAULT 'task';
-        ALTER TABLE task ADD COLUMN cycle_id TEXT REFERENCES cycle(id) ON DELETE SET NULL;
-        ALTER TABLE task ADD COLUMN module_id TEXT REFERENCES module(id) ON DELETE SET NULL;
         ",
     )?;
-    Ok(())
+    add_task_planning_columns(conn)
 }
 
 /// Adds the window theme of a project: gradient colors (comma separated), light or dark mode,
 /// intensity, and grain.
 fn add_project_themes(conn: &Connection) -> Result<(), CoreError> {
-    conn.execute_batch(
-        r"
-        ALTER TABLE project ADD COLUMN theme_colors TEXT NOT NULL DEFAULT '';
-        ALTER TABLE project ADD COLUMN theme_mode TEXT NOT NULL DEFAULT 'auto';
-        ALTER TABLE project ADD COLUMN theme_intensity INTEGER NOT NULL DEFAULT 50;
-        ALTER TABLE project ADD COLUMN theme_grain INTEGER NOT NULL DEFAULT 0;
-        ",
-    )?;
-    Ok(())
+    add_column(conn, "project", "theme_colors", "TEXT NOT NULL DEFAULT ''")?;
+    add_column(conn, "project", "theme_mode", "TEXT NOT NULL DEFAULT 'auto'")?;
+    add_column(conn, "project", "theme_intensity", "INTEGER NOT NULL DEFAULT 50")?;
+    add_column(conn, "project", "theme_grain", "INTEGER NOT NULL DEFAULT 0")
 }
 
 /// Archived tasks leave the board but stay in the store, ready to restore.
@@ -284,13 +287,12 @@ fn add_project_repository(conn: &Connection) -> Result<(), CoreError> {
 }
 
 fn add_task_commit_metadata(conn: &Connection) -> Result<(), CoreError> {
-    conn.execute_batch("ALTER TABLE task ADD COLUMN commit_id TEXT; ALTER TABLE task ADD COLUMN commit_date TEXT;")?;
-    Ok(())
+    add_column(conn, "task", "commit_id", "TEXT")?;
+    add_column(conn, "task", "commit_date", "TEXT")
 }
 
 fn add_task_archive(conn: &Connection) -> Result<(), CoreError> {
-    conn.execute_batch("ALTER TABLE task ADD COLUMN archived_at INTEGER;")?;
-    Ok(())
+    add_column(conn, "task", "archived_at", "INTEGER")
 }
 
 /// The agent that holds a task, and what it's doing with it.
@@ -614,8 +616,7 @@ fn add_task_history(conn: &Connection) -> Result<(), CoreError> {
 }
 
 fn add_history_actor(conn: &Connection) -> Result<(), CoreError> {
-    conn.execute_batch("ALTER TABLE task_change ADD COLUMN actor TEXT NOT NULL DEFAULT '';")?;
-    Ok(())
+    add_column(conn, "task_change", "actor", "TEXT NOT NULL DEFAULT ''")
 }
 
 /// Each store is a device with its own id, made once and never exported, and keeps the latest edit
@@ -659,6 +660,21 @@ pub(crate) fn ensure_item_links(conn: &Connection) -> Result<(), CoreError> {
 fn ensure_task_agent(conn: &Connection) -> Result<(), CoreError> {
     add_task_agent(conn)?;
     add_task_agent_claim(conn)
+}
+
+/// Re-runs every `add_column` migration so stores that reached a later schema without one of them
+/// (for example `task_change.actor`, `task.commit_id`, or `task.archived_at`) get repaired cleanly.
+fn ensure_added_columns(conn: &Connection) -> Result<(), CoreError> {
+    add_project_key_columns(conn)?;
+    add_task_planning_columns(conn)?;
+    add_project_themes(conn)?;
+    add_task_archive(conn)?;
+    add_task_agent(conn)?;
+    add_task_agent_claim(conn)?;
+    add_task_commit_metadata(conn)?;
+    add_history_actor(conn)?;
+    add_device_and_clock(conn)?;
+    add_sync_history(conn)
 }
 
 /// What device sync and connectors need to keep every incoming change: the newest clock of each
