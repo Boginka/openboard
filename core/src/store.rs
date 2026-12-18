@@ -3151,7 +3151,10 @@ mod tests {
                  ALTER TABLE project DROP COLUMN theme_grain;",
             )
             .unwrap();
-            conn.pragma_update(None, "user_version", (db::MIGRATIONS.len() - 1) as i64).unwrap();
+            // Start just before the repair, however many migrations come after it.
+            let same = |a: db::Migration, b: db::Migration| a as usize == b as usize;
+            let before = db::MIGRATIONS.iter().position(|m| same(*m, db::ensure_added_columns)).unwrap();
+            conn.pragma_update(None, "user_version", before as i64).unwrap();
         }
 
         let store = ProjectStore::open(path).unwrap();

@@ -671,7 +671,7 @@ fn ensure_task_agent(conn: &Connection) -> Result<(), CoreError> {
 
 /// Re-runs every `add_column` migration so stores that reached a later schema without one of them
 /// (for example `task_change.actor`, `task.commit_id`, or `task.archived_at`) get repaired cleanly.
-fn ensure_added_columns(conn: &Connection) -> Result<(), CoreError> {
+pub(crate) fn ensure_added_columns(conn: &Connection) -> Result<(), CoreError> {
     add_project_key_columns(conn)?;
     add_task_planning_columns(conn)?;
     add_project_themes(conn)?;
