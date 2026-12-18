@@ -1,6 +1,7 @@
 # Checks the Rust core's formatting and lints and runs its tests on every push and pull request. The core holds all
 # the rules, so this catches most mistakes; it runs on Linux because it's fast
-# and free. The app itself is built by the release workflow on a Mac.
+# and free. The Mac app is built here too, as the release workflow builds it, so a break shows
+# before a tag does.
 name: CI
 
 on:
@@ -49,3 +50,20 @@ jobs:
       - name: Tests
         run: cargo test --locked
         working-directory: linux
+
+  # The Mac app, built the way the release's DMG job builds it, signed ad hoc.
+  mac:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v7
+      # The runner's default Xcode can be older than the one the app is written against.
+      - name: Use the newest Xcode
+        run: |
+          xcode=$(ls -d /Applications/Xcode*.app | sort -V | tail -1)
+          sudo xcode-select -s "$xcode"
+          echo "::notice title=Toolchain::$(basename "$xcode"), $(swift --version 2>&1 | head -1)"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core
+      - name: Build the app
+        run: SIGN_IDENTITY=- mac/build.sh
