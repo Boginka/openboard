@@ -26,6 +26,7 @@ openboard tasks WEB [--status doing] [--label Bug] [--module Launch] [--blocked]
               [--agent claude] [--session working]
                                                     open work items in board order (--blocked shows only blocked items,
                                                     --all adds done, --archived lists the archived ones instead)
+openboard next [WEB] [--label Bug] [--module Launch] top open To Do item by priority, due date, and position
 openboard show WEB-12                               one item with notes and change history (each entry includes `actor`)
 openboard search "header bug" [--limit 20]          search every project
 openboard add WEB "Title" [--notes …] [--status todo] [--priority high] [--type bug]
@@ -73,6 +74,7 @@ openboard export [FILE] [--project WEB]             all data, or one project, as
                                                     (printed when there is no FILE)
 openboard import FILE [--replace --yes]             add an export file's items (same ids are
                                                     overwritten); --replace deletes everything first
+openboard import-file WEB export.csv                import Jira CSV, Linear CSV, or GitHub gh JSON offline
 openboard changes [--since SEQ] [--follow] [--skip-device ID] [--connector NAME]
                                                     every change after SEQ, one JSON line each
                                                     (--follow keeps printing new ones; leave out
@@ -86,6 +88,8 @@ openboard connector-state github [--position SEQ] [--set KEY=VALUE]… [--unset 
 openboard apply < CHANGES                           apply change lines from another device: per
                                                     field the newest edit wins, older ones are kept
                                                     in History
+openboard discard-changes --after SEQ               take back this device's own changes after SEQ
+                                                    that were never sent (for sync connectors)
 openboard batch < CALLS                             many calls, one transaction: JSON lines like
                                                     {"tool": "update_task", "args": {"id": "WEB-12", …}};
                                                     "$1.id" is call 1's answer's id; the first failure
@@ -101,6 +105,8 @@ openboard connector every ID 10m|"0 9 * * 1-5"|default
                                                     times of a cron line (local time)
 openboard connector run ID [--check | --options NAME | --action ID [--input PATH]]
 openboard connector log ID | remove ID --yes
+openboard connector reset ID --yes                  back to just added: settings, secrets, schedule,
+                                                    and what it keeps (`connector-state`) go; it's off
 openboard connector serve                           run turned-on connectors by their mode until stopped
                                                     (when the app isn't open; one of the two at a time)
 openboard mcp                                       run as an MCP server on stdin and stdout
@@ -123,7 +129,7 @@ while MCP records the client's `clientInfo.name` and app edits record `""`.
 ## MCP
 
 Add it to Claude Code with `claude mcp add openboard -- openboard mcp`. Tools: `set_project_repository`, `list_projects`,
-`list_tasks`, `get_task`, `search_tasks`, `create_task`, `create_tasks`, `create_label`, `create_module`,
+`list_tasks`, `next_task`, `get_task`, `search_tasks`, `create_task`, `create_tasks`, `create_label`, `create_module`,
 `update_task`, `claim_task`, `release_task`, `archive_task`, `restore_task`, `link_task`, `unlink_task`,
 `get_history`, `restore_change`. They take the same fields as the command, in snake_case (`append_notes`,
 `add_labels`, `include_done`, `archived`, `agent_session`, `blocked`). There is no delete tool: archive instead, which

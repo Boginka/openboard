@@ -13,6 +13,20 @@ internal static class Motion
     public static bool Enabled => Settings.AnimationsEnabled;
     public static double EaseOut(double progress) => 1 - Math.Pow(1 - progress, 3);
 
+    public static double SpringValue(double seconds, double response = 0.32, double damping = 0.84)
+    {
+        if (seconds <= 0) return 0;
+        var omega = 2 * Math.PI / Math.Max(0.05, response);
+        var zeta = Math.Clamp(damping, 0.2, 1.0);
+        if (zeta >= 0.999)
+        {
+            return 1 - Math.Exp(-omega * seconds) * (1 + omega * seconds);
+        }
+        var wd = omega * Math.Sqrt(1 - zeta * zeta);
+        var decay = Math.Exp(-zeta * omega * seconds);
+        return 1 - decay * (Math.Cos(wd * seconds) + (zeta / Math.Sqrt(1 - zeta * zeta)) * Math.Sin(wd * seconds));
+    }
+
     public static void Reveal(UIElement element, float x = 0, float y = 8, int milliseconds = 110)
     {
         if (!Enabled) return;
@@ -85,6 +99,33 @@ internal sealed class FrameAnimation
             if (progress < 1) return;
             Stop();
             completed?.Invoke();
+        };
+        CompositionTarget.Rendering += rendering;
+    }
+
+    public void StartSpring(Action<double> update, Action? completed = null, double response = 0.32, double damping = 0.84)
+    {
+        Stop();
+        if (!Motion.Enabled)
+        {
+            update(1);
+            completed?.Invoke();
+            return;
+        }
+
+        var settleSeconds = Math.Max(0.28, response * 1.35);
+        var clock = Stopwatch.StartNew();
+        rendering = (_, _) =>
+        {
+            var elapsed = clock.Elapsed.TotalSeconds;
+            if (elapsed >= settleSeconds)
+            {
+                update(1);
+                Stop();
+                completed?.Invoke();
+                return;
+            }
+            update(Motion.SpringValue(elapsed, response, damping));
         };
         CompositionTarget.Rendering += rendering;
     }

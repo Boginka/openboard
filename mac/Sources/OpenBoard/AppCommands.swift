@@ -132,7 +132,7 @@ struct AppCommands: Commands {
                 .keyboardShortcut("s", modifiers: .command)
                 .disabled(model == nil)
             Menu("Swimlanes") {
-                ForEach(SwimlaneGroup.allCases) { group in
+                ForEach(Array(SwimlaneGroup.allCases.enumerated()), id: \.element) { index, group in
                     let selected = model?.defaults.choice(SettingKey.swimlanes, default: SwimlaneGroup.none) == group
                     Button {
                         model?.defaults.set(group.rawValue, forKey: SettingKey.swimlanes)
@@ -143,6 +143,7 @@ struct AppCommands: Commands {
                             Text(group.title)
                         }
                     }
+                    .keyboardShortcut(KeyEquivalent(Character("\(index + 1)")), modifiers: [.control, .option])
                 }
             }
             .disabled(model == nil)
@@ -165,6 +166,9 @@ struct AppCommands: Commands {
                 .disabled(selectedTask == nil)
             Button("Rename") { if let model, let selectedTask { model.renamingTaskID = selectedTask.id } }
                 .keyboardShortcut("r", modifiers: [.command, .shift])
+                .disabled(selectedTask == nil)
+            Button("Add Link…") { if let model, let selectedTask { model.taskAddingLink = selectedTask } }
+                .keyboardShortcut("l")
                 .disabled(selectedTask == nil)
             Divider()
             Button("Move to Next Lane") { moveSelectedTask(by: 1) }

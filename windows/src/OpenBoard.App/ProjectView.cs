@@ -4,7 +4,9 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
 using OpenBoard.Core;
+using Windows.Foundation;
 using Windows.System;
 
 namespace OpenBoard.App;
@@ -24,6 +26,9 @@ public sealed class ProjectView
     };
     private (string?, ProjectTab) lastPage;
     private Flyout? openFilter;
+    private readonly FrameAnimation listDoneMotion = new();
+    private DoneDisplay? lastListDoneDisplay;
+    private string? lastListProjectId;
 
     public FrameworkElement Element => root;
     internal bool IsFilterOpen => openFilter is not null;
@@ -139,6 +144,7 @@ public sealed class ProjectView
             case ProjectTab.WorkItems:
                 actions.Children.Add(LayoutMenu());
                 actions.Children.Add(FilterControls());
+                if (SettledDoneButton() is { } settled) actions.Children.Add(settled);
                 actions.Children.Add(DisplayMenu());
                 actions.Children.Add(Ui.Button("Add work item", () => Model.BeginNewTask(), accent: true, glyph: "")
                     .Tip("Add work item (Ctrl+N)").Id("add-work-item"));
@@ -324,10 +330,126 @@ public sealed class ProjectView
         return flyout;
     }
 
+    private FrameworkElement? SettledDoneButton()
+    {
+        var doneDisplay = Settings.Choice(SettingKey.DoneDisplay, DoneDisplay.Expanded);
+        if (doneDisplay != DoneDisplay.Hidden) return null;
+        var doneLanes = Model.Lanes.Where(lane => lane.Status == TaskStatus.Done).ToList();
+        if (doneLanes.Count == 0) return null;
+
+        var cutoff = Settings.Choice(SettingKey.DoneWindow, DoneWindow.Month).CutoffMillis();
+        var visible = doneLanes
+            .SelectMany(lane => Model.VisibleTasks(lane, cutoff))
+            .OrderByDescending(task => task.CompletedAt ?? 0)
+            .ThenByDescending(task => task.Number)
+            .ToList();
+        var totalMatching = doneLanes.Sum(lane => Model.TasksIn(lane).Count(Model.MatchesFilters));
+        var hiddenOlder = Math.Max(0, totalMatching - visible.Count);
+
+        var badge = new Border
+        {
+            MinWidth = 18,
+            Height = 18,
+            CornerRadius = new CornerRadius(9),
+            Background = Ui.SubtleTertiary,
+            Padding = new Thickness(5, 0, 5, 0),
+            Child = Ui.Text(visible.Count.ToString(CultureInfo.InvariantCulture), 11, FontWeights.SemiBold, Ui.TextSecondary).Center(),
+        };
+        var button = new Button
+        {
+            Content = Ui.Row(6, Parts.StatusIcon(TaskStatus.Done), badge),
+            Padding = new Thickness(8, 5, 8, 5),
+            CornerRadius = new CornerRadius(4),
+            Background = Ui.CardBackground,
+            BorderBrush = Ui.CardStroke,
+            BorderThickness = new Thickness(1),
+        }.Tip($"Browse hidden Done items ({visible.Count})").Id("settled-done-button", $"Hidden Done items ({visible.Count})");
+
+        var flyout = FilterFlyout();
+        flyout.Placement = FlyoutPlacementMode.BottomEdgeAlignedRight;
+
+        var list = Ui.Column(2);
+        if (visible.Count == 0)
+        {
+            list.Children.Add(Ui.Text(Model.HasActiveFilters ? "No matching done items." : "No completed items yet.", 13, null, Ui.TextSecondary).Margin(6, 8, 6, 8));
+        }
+        else
+        {
+            foreach (var task in visible)
+            {
+                var id = Model.Identifier(task);
+                var title = Ui.Column(2,
+                    Ui.Text(task.Title, 13, FontWeights.Medium, Ui.TextSecondary, wrap: true),
+                    Ui.Caption(id, Ui.TextTertiary));
+                FrameworkElement? when = task.CompletedAt is { } completed
+                    ? Ui.Caption(Day.Relative(completed), Ui.TextTertiary).Margin(8, 0, 0, 0)
+                    : null;
+                var row = OverviewLink(
+                    Ui.Columns("auto,*,auto", Parts.KindIcon(task.Kind, 12).Margin(0, 0, 8, 0), title, when),
+                    $"settled-task-{id}", $"{id} {task.Title}", () =>
+                    {
+                        flyout.Hide();
+                        Model.SelectedTaskId = task.Id;
+                    });
+                row.DoubleTapped += (_, _) =>
+                {
+                    flyout.Hide();
+                    Model.OpenInSheet(task);
+                };
+                row.ContextFlyout = Parts.TaskMenu(shell, task);
+                list.Children.Add(row);
+            }
+        }
+        if (hiddenOlder > 0)
+        {
+            var window = Settings.Choice(SettingKey.DoneWindow, DoneWindow.Month);
+            list.Children.Add(Ui.Caption($"{hiddenOlder} older hidden · {window.Title().ToLowerInvariant()} shown", Ui.TextTertiary).Margin(8, 6, 8, 4));
+        }
+
+        var viewport = Ui.Scroll(list);
+        viewport.MaxHeight = 340;
+
+        var footer = Ui.Row(6);
+        footer.Children.Add(Ui.Button("Expand", () =>
+        {
+            flyout.Hide();
+            Settings.Set(SettingKey.DoneDisplay, DoneDisplay.Expanded);
+        }).Id("settled-done-expand"));
+        if (doneDisplay == DoneDisplay.Hidden)
+        {
+            footer.Children.Add(Ui.Button("Collapse to rail", () =>
+            {
+                flyout.Hide();
+                Settings.Set(SettingKey.DoneDisplay, DoneDisplay.Collapsed);
+            }).Id("settled-done-collapse"));
+        }
+        else
+        {
+            footer.Children.Add(Ui.Button("Hide", () =>
+            {
+                flyout.Hide();
+                Settings.Set(SettingKey.DoneDisplay, DoneDisplay.Hidden);
+            }).Id("settled-done-hide"));
+        }
+
+        var panel = Ui.Column(10,
+            Ui.Columns("*,auto",
+                Ui.BodyStrong($"Done ({visible.Count})"),
+                Ui.Caption(doneDisplay == DoneDisplay.Hidden ? "Hidden" : "Collapsed", Ui.TextTertiary)),
+            viewport,
+            new Border { Height = 1, Background = Ui.Divider },
+            footer);
+        panel.Width = 340;
+        flyout.Content = panel.Id("settled-done-panel", "Settled Done items");
+        button.Flyout = flyout;
+        return button;
+    }
+
     private FrameworkElement DisplayMenu()
     {
         var button = new DropDownButton { Content = Ui.Row(8, Ui.Icon("", 14), Ui.Text("Display")) }.Tip("Display options").Id("display-menu");
         var density = Settings.Choice(SettingKey.Density, CardDensity.Comfortable);
+        var doneDisplay = Settings.Choice(SettingKey.DoneDisplay, DoneDisplay.Expanded);
         var doneWindow = Settings.Choice(SettingKey.DoneWindow, DoneWindow.Month);
         var swimlanes = Settings.Choice(SettingKey.Swimlanes, SwimlaneGroup.None);
         var menu = Ui.Menu();
@@ -335,6 +457,10 @@ public sealed class ProjectView
         foreach (var (key, title) in CardProperties) menu.Items.Add(Ui.Toggle(title, Settings.Bool(key), on => Settings.Set(key, on)));
         menu.Items.Add(Ui.Separator());
         menu.Items.Add(Ui.Toggle("Backlog column", Settings.Bool(SettingKey.ShowBacklogColumn), on => Settings.Set(SettingKey.ShowBacklogColumn, on)));
+        menu.Items.Add(Ui.Submenu("Done lanes", null,
+            Ui.Radio("Expanded", "done-display", doneDisplay == DoneDisplay.Expanded, () => Settings.Set(SettingKey.DoneDisplay, DoneDisplay.Expanded)),
+            Ui.Radio("Collapsed", "done-display", doneDisplay == DoneDisplay.Collapsed, () => Settings.Set(SettingKey.DoneDisplay, DoneDisplay.Collapsed)),
+            Ui.Radio("Hidden", "done-display", doneDisplay == DoneDisplay.Hidden, () => Settings.Set(SettingKey.DoneDisplay, DoneDisplay.Hidden))));
         menu.Items.Add(Ui.Submenu("Density", null,
             Ui.Radio("Comfortable", "density", density == CardDensity.Comfortable, () => Settings.Set(SettingKey.Density, CardDensity.Comfortable)),
             Ui.Radio("Compact", "density", density == CardDensity.Compact, () => Settings.Set(SettingKey.Density, CardDensity.Compact))));
@@ -521,7 +647,7 @@ public sealed class ProjectView
         foreach (var label in Model.LabelsOf(task)) chips.Children.Add(Parts.LabelChip(label));
         if (task.AgentSession.Holds()) chips.Children.Add(Parts.AgentChip(task));
         var grid = Ui.Columns("auto,auto,auto,*,auto,auto",
-            Parts.PriorityIcon(task.Priority).Width(18).Margin(0, 0, 8, 0),
+            Parts.PriorityIcon(task.Priority, 14, task.Status == TaskStatus.Done).Width(18).Margin(0, 0, 8, 0),
             Parts.KindIcon(task.Kind, 14).Margin(0, 0, 10, 0),
             Ui.Text(Model.Identifier(task), 12, FontWeights.Medium, Ui.TextSecondary).Width(64),
             Ui.Row(8, Parts.StatusIcon(task.Status), Ui.Text(task.Title, 14, null, task.Status == TaskStatus.Done ? Ui.TextSecondary : Ui.TextPrimary)),
@@ -548,12 +674,139 @@ public sealed class ProjectView
 
     private FrameworkElement ListLayout()
     {
+        listDoneMotion.Stop();
         var cutoff = Settings.Choice(SettingKey.DoneWindow, DoneWindow.Month).CutoffMillis();
+        var doneDisplay = Settings.Choice(SettingKey.DoneDisplay, DoneDisplay.Expanded);
+        var projectId = Model.SelectedProject?.Id;
+        var previousDone = lastListDoneDisplay;
+        var animateDone = Motion.Enabled
+            && previousDone is not null
+            && previousDone.Value != doneDisplay
+            && lastListProjectId == projectId;
+        lastListDoneDisplay = doneDisplay;
+        lastListProjectId = projectId;
+
         var column = Ui.Column(4);
         column.Padding = new Thickness(16, 12, 16, 24);
+        var hiddenDoneCount = 0;
+        var hasHiddenDoneLane = false;
+        var animatedPanels = new List<(Border Wrapper, StackPanel Rows, TranslateTransform Shift, RectangleGeometry Clip, double StartH, double EndH, bool RemoveOnEnd, List<(FrameworkElement Row, TranslateTransform Shift)> CascadeRows)>();
+        var chevronRotations = new List<(RotateTransform Rotate, double FromAngle, double ToAngle)>();
+        var measureWidth = Math.Max(scroll.ActualWidth - 32, 600);
+        var maxAnimHeight = Math.Clamp(scroll.ActualHeight > 0 ? scroll.ActualHeight * 0.65 : 360, 220, 480);
+
         foreach (var lane in Model.Lanes)
         {
             var tasks = Model.VisibleTasks(lane, cutoff);
+            if (lane.Status == TaskStatus.Done)
+            {
+                if (doneDisplay == DoneDisplay.Hidden)
+                {
+                    hasHiddenDoneLane = true;
+                    hiddenDoneCount += tasks.Count;
+                    continue;
+                }
+                var collapsed = doneDisplay == DoneDisplay.Collapsed;
+                var addDone = Ui.IconButton("", $"Add a work item to {lane.Name}", () => Model.BeginNewTask(lane), 12).Id($"list-add-{lane.Name}");
+                var badge = new Border
+                {
+                    MinWidth = 22,
+                    Height = 18,
+                    CornerRadius = new CornerRadius(9),
+                    Background = Ui.SubtleTertiary,
+                    Padding = new Thickness(6, 0, 6, 0),
+                    Child = Ui.Text(tasks.Count.ToString(CultureInfo.InvariantCulture), 11, FontWeights.SemiBold, Ui.TextSecondary).Center(),
+                };
+                var chevron = Ui.Icon("\uE76C", 10, Ui.TextSecondary);
+                chevron.Width = 12;
+                chevron.Height = 12;
+                chevron.RenderTransformOrigin = new Point(0.5, 0.5);
+                var chevronRotate = new RotateTransform { Angle = collapsed ? 0 : 90 };
+                chevron.RenderTransform = chevronRotate;
+                if (animateDone && ((collapsed && previousDone == DoneDisplay.Expanded) || (!collapsed && previousDone == DoneDisplay.Collapsed)))
+                {
+                    var fromA = collapsed ? 90.0 : 0.0;
+                    var toA = collapsed ? 0.0 : 90.0;
+                    chevronRotate.Angle = fromA;
+                    chevronRotations.Add((chevronRotate, fromA, toA));
+                }
+                var titleText = Ui.Text(lane.Name, 14, FontWeights.SemiBold, collapsed ? Ui.TextSecondary : Ui.TextPrimary);
+                var toggle = new Button
+                {
+                    Content = Ui.Row(8, chevron, Parts.StatusIcon(lane.Status), titleText, badge),
+                    HorizontalAlignment = HorizontalAlignment.Stretch,
+                    HorizontalContentAlignment = HorizontalAlignment.Left,
+                    Background = Ui.Transparent,
+                    BorderThickness = new Thickness(0),
+                    CornerRadius = new CornerRadius(6),
+                    Padding = new Thickness(12, 8, 10, 8),
+                }.Tip(collapsed ? $"Expand {lane.Name} ({tasks.Count})" : $"Collapse {lane.Name} (Ctrl+Shift+D)")
+                 .Id(collapsed ? $"list-lane-collapsed-{lane.Name}" : $"list-collapse-{lane.Name}",
+                     collapsed ? $"{lane.Name} (collapsed, {tasks.Count})" : $"Collapse {lane.Name} ({tasks.Count})");
+                toggle.Click += (_, _) => Settings.Set(SettingKey.DoneDisplay, collapsed ? DoneDisplay.Expanded : DoneDisplay.Collapsed);
+                column.Children.Add(Ui.Columns("*,auto", toggle, addDone).Margin(0, 14, 4, 4).Id($"list-lane-{lane.Name}"));
+
+                if (collapsed)
+                {
+                    if (animateDone && previousDone == DoneDisplay.Expanded && tasks.Count > 0)
+                    {
+                        var closingRows = Ui.Column(4);
+                        foreach (var task in tasks.Take(8)) closingRows.Children.Add(WorkItemRow(task));
+                        closingRows.Measure(new Size(measureWidth, double.PositiveInfinity));
+                        var startH = Math.Min(closingRows.DesiredSize.Height, maxAnimHeight);
+                        var shift = new TranslateTransform();
+                        closingRows.RenderTransform = shift;
+                        var clip = new RectangleGeometry { Rect = new Rect(0, 0, measureWidth + 200, startH) };
+                        var wrapper = new Border
+                        {
+                            Child = closingRows,
+                            Height = startH,
+                            Clip = clip,
+                            IsHitTestVisible = false,
+                        };
+                        column.Children.Add(wrapper);
+                        animatedPanels.Add((wrapper, closingRows, shift, clip, startH, 0, true, new()));
+                    }
+                    continue;
+                }
+                if (animateDone && tasks.Count > 0)
+                {
+                    var doneRows = Ui.Column(4);
+                    var cascadeRows = new List<(FrameworkElement Row, TranslateTransform Shift)>();
+                    var idx = 0;
+                    foreach (var task in tasks)
+                    {
+                        var rowEl = WorkItemRow(task);
+                        if (idx < 7)
+                        {
+                            var rowShift = new TranslateTransform { Y = -10 };
+                            rowEl.RenderTransform = rowShift;
+                            rowEl.Opacity = 0;
+                            cascadeRows.Add((rowEl, rowShift));
+                        }
+                        doneRows.Children.Add(rowEl);
+                        idx++;
+                    }
+                    doneRows.Measure(new Size(measureWidth, double.PositiveInfinity));
+                    var endH = Math.Min(doneRows.DesiredSize.Height, maxAnimHeight);
+                    var shift = new TranslateTransform();
+                    doneRows.RenderTransform = shift;
+                    var clip = new RectangleGeometry { Rect = new Rect(0, 0, measureWidth + 200, 0) };
+                    var wrapper = new Border
+                    {
+                        Child = doneRows,
+                        Height = 0,
+                        Clip = clip,
+                    };
+                    column.Children.Add(wrapper);
+                    animatedPanels.Add((wrapper, doneRows, shift, clip, 0, endH, false, cascadeRows));
+                }
+                else
+                {
+                    foreach (var task in tasks) column.Children.Add(WorkItemRow(task));
+                }
+                continue;
+            }
             var add = Ui.IconButton("", $"Add a work item to {lane.Name}", () => Model.BeginNewTask(lane), 12).Id($"list-add-{lane.Name}");
             column.Children.Add(Ui.Columns("auto,auto,auto,*,auto",
                 Parts.StatusIcon(lane.Status).Margin(0, 0, 8, 0),
@@ -562,6 +815,77 @@ public sealed class ProjectView
                 null,
                 add).Margin(10, 14, 4, 4).Id($"list-lane-{lane.Name}"));
             foreach (var task in tasks) column.Children.Add(WorkItemRow(task));
+        }
+        if (animatedPanels.Count > 0 || chevronRotations.Count > 0)
+        {
+            var clipWidth = Math.Max(measureWidth + 200, 1800);
+            listDoneMotion.StartSpring(p =>
+            {
+                var clampedP = Math.Clamp(p, 0, 1);
+                foreach (var rot in chevronRotations)
+                {
+                    rot.Rotate.Angle = rot.FromAngle + (rot.ToAngle - rot.FromAngle) * p;
+                }
+                foreach (var item in animatedPanels)
+                {
+                    var h = Math.Max(0, item.StartH + (item.EndH - item.StartH) * p);
+                    item.Wrapper.Height = h;
+                    item.Clip.Rect = new Rect(0, 0, clipWidth, h);
+                    if (item.RemoveOnEnd)
+                    {
+                        item.Rows.Opacity = Math.Clamp(1 - clampedP * 1.15, 0, 1);
+                        item.Shift.Y = -8 * clampedP;
+                    }
+                    else
+                    {
+                        for (var i = 0; i < item.CascadeRows.Count; i++)
+                        {
+                            var rp = Math.Clamp((clampedP - i * 0.045) / 0.58, 0, 1);
+                            var eased = Motion.EaseOut(rp);
+                            item.CascadeRows[i].Row.Opacity = eased;
+                            item.CascadeRows[i].Shift.Y = -10 * (1 - eased);
+                        }
+                    }
+                }
+            }, () =>
+            {
+                foreach (var rot in chevronRotations) rot.Rotate.Angle = rot.ToAngle;
+                foreach (var item in animatedPanels)
+                {
+                    if (item.RemoveOnEnd)
+                    {
+                        column.Children.Remove(item.Wrapper);
+                    }
+                    else
+                    {
+                        item.Wrapper.Height = double.NaN;
+                        item.Wrapper.Clip = null;
+                        item.Rows.Opacity = 1;
+                        item.Rows.RenderTransform = null;
+                        foreach (var (rowEl, _) in item.CascadeRows)
+                        {
+                            rowEl.Opacity = 1;
+                            rowEl.RenderTransform = null;
+                        }
+                    }
+                }
+            }, response: 0.30, damping: 0.84);
+        }
+        if (hasHiddenDoneLane)
+        {
+            var showDone = new Button
+            {
+                Content = Ui.Row(8,
+                    Parts.StatusIcon(TaskStatus.Done),
+                    Ui.Caption($"Done hidden ({hiddenDoneCount}) · Show", Ui.TextSecondary)),
+                Background = Ui.Transparent,
+                BorderThickness = new Thickness(0),
+                Padding = new Thickness(10, 6, 10, 6),
+                Margin = new Thickness(0, 12, 0, 0),
+                HorizontalAlignment = HorizontalAlignment.Left,
+            }.Tip("Show Done lanes").Id("list-show-done");
+            showDone.Click += (_, _) => Settings.Set(SettingKey.DoneDisplay, DoneDisplay.Expanded);
+            column.Children.Add(showDone);
         }
         column.KeyDown += (_, e) =>
         {
