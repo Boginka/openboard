@@ -26,6 +26,7 @@ openboard tasks WEB [--status doing] [--label Bug] [--module Launch] [--blocked]
               [--agent claude] [--session working]
                                                     open work items in board order (--blocked shows only blocked items,
                                                     --all adds done, --archived lists the archived ones instead)
+openboard next [WEB] [--label Bug] [--module Launch] top open To Do item by priority, due date, and position
 openboard show WEB-12                               one item with notes and change history (each entry includes `actor`)
 openboard search "header bug" [--limit 20]          search every project
 openboard add WEB "Title" [--notes …] [--status todo] [--priority high] [--type bug]
@@ -127,7 +128,7 @@ while MCP records the client's `clientInfo.name` and app edits record `""`.
 ## MCP
 
 Add it to Claude Code with `claude mcp add openboard -- openboard mcp`. Tools: `set_project_repository`, `list_projects`,
-`list_tasks`, `get_task`, `search_tasks`, `create_task`, `create_tasks`, `create_label`, `create_module`,
+`list_tasks`, `next_task`, `get_task`, `search_tasks`, `create_task`, `create_tasks`, `create_label`, `create_module`,
 `update_task`, `claim_task`, `release_task`, `archive_task`, `restore_task`, `link_task`, `unlink_task`,
 `get_history`, `restore_change`. They take the same fields as the command, in snake_case (`append_notes`,
 `add_labels`, `include_done`, `archived`, `agent_session`, `blocked`). There is no delete tool: archive instead, which
