@@ -9,10 +9,10 @@ window.FACTS = {
   windowsMin: "Windows 10 (2004) or later",
   linuxMin: "Ubuntu 24.04 or later",
   // Measured on a MacBook Air (M1, 16 GB): the installed app, the agent command inside it included.
-  appSize: "3.6 MB",
+  appSize: "5.9 MB",
   // Idle, a minute after launch with sample data: CPU from process time, memory from `footprint`.
-  idleCpu: "0.03%",
-  idleRam: "45 MB",
+  idleCpu: "0.09%",
+  idleRam: "46 MB",
   accounts: "0",
   repo: "https://github.com/igorsyrbu/openboard",
   // The release workflow attaches copies without the version to every release, so these never change.
