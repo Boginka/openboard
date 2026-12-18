@@ -41,15 +41,20 @@ public sealed class SearchPalette
     public SearchPalette(MainWindow shell)
     {
         this.shell = shell;
+        titleSearchPrompt.TextTrimming = TextTrimming.CharacterEllipsis;
         titleBarButton = new Button
         {
             Content = Ui.Columns("auto,*,auto", titleSearchIcon, titleSearchPrompt, titleSearchShortcut),
-            Width = 360,
+            MaxWidth = 360,
+            MinWidth = 36,
             Height = 32,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
             HorizontalContentAlignment = HorizontalAlignment.Stretch,
             Padding = new Thickness(12, 0, 12, 0),
+            Margin = new Thickness(8, 0, 8, 0),
             VerticalAlignment = VerticalAlignment.Center,
-        }.Id("titlebar-search", "Search");
+        }.Tip("Search or run a command (Ctrl+K)").Id("titlebar-search", "Search");
+        titleBarButton.SizeChanged += (_, e) => UpdateTitleSearchLayout(e.NewSize.Width);
         titleBarButton.Click += (_, _) => Model.IsSearching = true;
 
         field.Id("search-field");
@@ -106,6 +111,18 @@ public sealed class SearchPalette
         var hint = Ui.Caption(text, Ui.TextTertiary).Margin(0, 0, right ? 0 : 14, 0);
         footerHints.Add(hint);
         return hint;
+    }
+
+    private void UpdateTitleSearchLayout(double width)
+    {
+        if (width <= 0) return;
+        var iconOnly = width < 120;
+        titleSearchPrompt.Visibility = iconOnly ? Visibility.Collapsed : Visibility.Visible;
+        titleSearchShortcut.Visibility = width < 210 ? Visibility.Collapsed : Visibility.Visible;
+        titleSearchPrompt.Text = width < 295 ? "Search" : "Search or run a command";
+        titleSearchIcon.Margin = iconOnly ? new Thickness(0) : new Thickness(0, 0, 8, 0);
+        titleBarButton.HorizontalContentAlignment = iconOnly ? HorizontalAlignment.Center : HorizontalAlignment.Stretch;
+        titleBarButton.Padding = iconOnly ? new Thickness(8, 0, 8, 0) : new Thickness(10, 0, 10, 0);
     }
 
     public Button TitleBarButton() => titleBarButton;
