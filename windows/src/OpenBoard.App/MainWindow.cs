@@ -127,9 +127,11 @@ public sealed class MainWindow : Window
         };
         poll.Tick += (_, _) => model.PollOutsideChanges();
         poll.Start();
-        backups.Tick += (_, _) => Backups.RunIfDue(model);
+        void RunBackup() => _ = Backups.RunIfDueAsync(model.StorePath, Settings,
+            message => DispatcherQueue.TryEnqueue(() => model.ErrorMessage = message));
+        backups.Tick += (_, _) => RunBackup();
         backups.Start();
-        if (!launch.IsTest) Backups.RunIfDue(model);
+        if (!launch.IsTest) RunBackup();
         Closed += (_, _) =>
         {
             SaveBounds();

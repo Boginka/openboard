@@ -1168,6 +1168,10 @@ impl ProjectStore {
     pub fn import_json(&self, json: String, mode: ImportMode) -> Result<ImportSummary, CoreError> {
         transfer::import(&mut self.connection(), &json, mode)
     }
+
+    pub fn import_external(&self, project_id: String, content: String) -> Result<i64, CoreError> {
+        crate::external_import::import_external(self, &project_id, &content)
+    }
 }
 
 impl ProjectStore {
@@ -3125,6 +3129,42 @@ mod tests {
         assert!(columns.iter().any(|name| name == "agent_claim"));
         let project = store.projects(false).unwrap().remove(0);
         assert!(store.tasks(project.id).unwrap().is_empty());
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_store_missing_skipped_added_columns_including_actor_gets_repaired() {
+        let dir = std::env::temp_dir().join(format!("openboard-ensure-cols-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("store.sqlite").to_string_lossy().into_owned();
+        {
+            let store = ProjectStore::open(path.clone()).unwrap();
+            store.create_project("Main".into()).unwrap();
+        }
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "ALTER TABLE task_change DROP COLUMN actor;
+                 ALTER TABLE task DROP COLUMN commit_id;
+                 ALTER TABLE task DROP COLUMN commit_date;
+                 ALTER TABLE project DROP COLUMN theme_grain;",
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", (db::MIGRATIONS.len() - 1) as i64).unwrap();
+        }
+
+        let store = ProjectStore::open(path).unwrap();
+        let version: i64 = store.connection().query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
+        assert_eq!(version, db::MIGRATIONS.len() as i64);
+
+        let project = store.projects(false).unwrap().remove(0);
+        let todo = lane(&store, &project, TaskStatus::Todo);
+        let task = store.create_task(todo.id, "Check actor".into(), false).unwrap();
+        let history = store.task_history(task.id).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].actor, "");
+
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }

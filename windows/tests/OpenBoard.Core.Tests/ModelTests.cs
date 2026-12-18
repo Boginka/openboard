@@ -191,6 +191,33 @@ public class ModelTests
     }
 
     [Fact]
+    public void LocalTaskPatchesMatchStoreAfterReload()
+    {
+        using var temp = new TempStore(seeded: true);
+        var model = temp.Model();
+        model.Destination = Destination.Project(model.Projects[0].Id);
+        var todo = model.BoardLanes.First(lane => lane.Status == TaskStatus.Todo);
+        var done = model.BoardLanes.First(lane => lane.Status == TaskStatus.Done);
+        var bug = model.Labels.First(label => label.Name == "Bug");
+
+        Assert.True(model.AddTask("Blocker", todo));
+        Assert.True(model.AddTask("Dependent", todo));
+        var blocker = model.TasksIn(todo).Single(t => t.Title == "Blocker");
+        var dependent = model.TasksIn(todo).Single(t => t.Title == "Dependent");
+        Assert.True(model.CreateItemLink(blocker.Id, LinkKind.Blocks, dependent.Id, null));
+        Assert.True(model.IsBlocked(dependent.Id));
+
+        model.ToggleLabel(bug, dependent);
+        Assert.Contains(bug.Id, model.Tasks.Single(t => t.Id == dependent.Id).LabelIds);
+
+        model.MoveTask(blocker.Id, done, 0);
+        Assert.False(model.IsBlocked(dependent.Id));
+        var beforeReloadOrder = model.TasksIn(done).Select(t => t.Id).ToList();
+        model.ReloadTasks();
+        Assert.Equal(beforeReloadOrder, model.TasksIn(done).Select(t => t.Id).ToList());
+    }
+
+    [Fact]
     public void DeletingALaneMovesItsTasksLeft()
     {
         using var temp = new TempStore(seeded: true);
@@ -374,6 +401,27 @@ public class ModelTests
             settings.Set(SettingKey.AutomaticBackups, false);
             Day.Now = () => start.AddDays(40);
             Assert.False(Backups.RunIfDue(model));
+        }
+        finally
+        {
+            Day.Now = () => DateTime.Now;
+        }
+    }
+
+    [Fact]
+    public async Task BackgroundBackupWritesFileAndRespectsSchedule()
+    {
+        using var temp = new TempStore(seeded: true);
+        var settings = AppSettings.InMemory();
+        var now = new DateTime(2026, 2, 1, 10, 0, 0);
+        try
+        {
+            Day.Now = () => now;
+            string? error = null;
+            Assert.True(await Backups.RunIfDueAsync(temp.Path, settings, msg => error = msg));
+            Assert.Null(error);
+            Assert.Single(Directory.GetFiles(Backups.Folder(temp.Path), "*.json"));
+            Assert.False(await Backups.RunIfDueAsync(temp.Path, settings, msg => error = msg));
         }
         finally
         {
