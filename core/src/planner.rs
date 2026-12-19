@@ -1362,6 +1362,10 @@ pub fn parse_quick_add(text: &str, today: &str, overview: &Overview) -> Result<Q
         }
         i += 1;
     }
+    // "!" with a day and no "due": that day is the deadline.
+    if result.deadline_flagged && result.deadline.is_none() {
+        result.deadline = result.start_date.clone();
+    }
     result.title = title.join(" ");
     if result.title.is_empty() {
         return Err(CoreError::invalid("Type a title for the task."));
@@ -1565,6 +1569,8 @@ mod tests {
         assert!(q.deadline_flagged && q.milestone);
         assert_eq!(q.deadline.as_deref(), Some("2027-01-12"));
         assert_eq!(q.project_id.as_deref(), Some(project.id.as_str()));
+        let q = store.parse_quick_add("Renew passport tomorrow !".into(), "2027-01-11".into()).unwrap();
+        assert_eq!(q.deadline.as_deref(), Some("2027-01-12"));
         let q = store.parse_quick_add("Call #unknown about 3 things".into(), "2027-01-11".into()).unwrap();
         assert_eq!(q.title, "Call #unknown about 3 things");
         assert!(store.parse_quick_add("2h".into(), "2027-01-11".into()).is_err());

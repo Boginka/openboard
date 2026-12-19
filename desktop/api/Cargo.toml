@@ -1,0 +1,20 @@
+[package]
+name = "planner-api"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+# The planner's calls as JSON, shared by the desktop app (src-tauri) and the browser dev server.
+[dependencies]
+openboard-core = { path = "../../core" }
+serde = "1"
+serde_json = "1"
+tiny_http = { version = "0.12", optional = true }
+
+[features]
+devserver = ["dep:tiny_http"]
+
+[[bin]]
+name = "planner-devserver"
+required-features = ["devserver"]
