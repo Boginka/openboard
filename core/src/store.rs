@@ -1301,7 +1301,7 @@ fn creates_blocks_cycle(connection: &Connection, source: &str, target: &str) -> 
     Ok(false)
 }
 
-fn record(
+pub(crate) fn record(
     connection: &Connection,
     task_id: &str,
     field: &str,
@@ -3110,7 +3110,8 @@ mod tests {
             let conn = rusqlite::Connection::open(&path).unwrap();
             conn.execute_batch("ALTER TABLE task DROP COLUMN agent; ALTER TABLE task DROP COLUMN agent_session;")
                 .unwrap();
-            conn.pragma_update(None, "user_version", (db::MIGRATIONS.len() - 1) as i64).unwrap();
+            // Back to before `ensure_module_archive_and_task_agent`, the migration before the planner's.
+            conn.pragma_update(None, "user_version", (db::MIGRATIONS.len() - 2) as i64).unwrap();
         }
 
         let store = ProjectStore::open(path).unwrap();
