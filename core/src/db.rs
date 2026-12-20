@@ -37,6 +37,7 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
     ensure_task_agent,
     ensure_added_columns,
     ensure_module_archive_and_task_agent,
+    crate::planner::create_tables,
 ];
 
 pub(crate) const DEFAULT_LANES: [(&str, TaskStatus); 4] = [
